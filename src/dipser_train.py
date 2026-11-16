@@ -1,0 +1,357 @@
+"""DIPSER: detect and forecast self-reported boredom from our per-second face features.
+
+Input: <data>/seconds.csv.gz (+ seconds_emb.npz) from dipser_dataset.py, one row per student-second.
+
+Targets (one model output each):
+  bored_now     detection: is the student bored at the end of this second?
+  onset_<H>s    forecasting: not bored now -> bored within H s (H = 5, 10, 15, 30); only defined while not bored
+
+Models, each a baseline for the next:
+  base      constant = training positive rate. AUROC 0.5, AUPRC = positive rate: the floor
+  time      logistic regression on time into the recording only (no face at all): is it just "later = more bored"?
+  lr_now    logistic regression on the current second's features (no history)
+  lr_win    logistic regression on window summaries of the last 30 s (see window_features)
+  hgb_win   gradient-boosted trees on the same window summaries (non-linear, interactions)
+  gru, lstm, tcn
+            small neural sequence models on the raw last --seq seconds of features, one network per fold
+            with one output per target (multitask), trained with early stopping on held-out training students
+
+Features: the z_ columns (each student relative to their own past, causal) of the chosen --groups, plus `seen`
+(share of the second's frames with a face; 0 for camera gaps). --raw uses the raw columns instead (then the model
+can learn "who", which a student-disjoint split punishes). --emb K adds K PCA components of the 1280-d backbone
+embedding (PCA fit on the training fold only, then causal per-student z, like the others).
+
+Evaluation: GroupKFold by student (no student in both train and test). AUROC and AUPRC are computed inside each
+test fold and averaged over folds (see fold_mean), with a 95% CI from resampling students. Only seconds >= --start
+are used, so the causal z-scores (20 s warm-up) and the 30 s windows have history.
+
+  python src/dipser_train.py                                     # all models, default feature groups
+  python src/dipser_train.py --models lr_win --groups pose       # one group alone (ablation)
+  python src/dipser_train.py --models lr_win,gru --emb 32 --tag emb32
+  python src/dipser_train.py --models lr_win --coef               # + the window model's largest weights
+"""
+import argparse, copy, sys, time
+from pathlib import Path
+import numpy as np, pandas as pd
+import torch, torch.nn as nn, torch.nn.functional as F
+from sklearn.decomposition import PCA
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import GroupKFold
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dipser_dataset import HORIZONS, causal_z
+
+TARGETS = ["bored_now"] + [f"onset_{H}s" for H in HORIZONS]
+EMOTIONS = ("neutral", "happy", "sad", "surprise", "fear", "disgust", "anger", "contempt")
+GROUPS = {                                    # per-second columns of dipser_dataset.py, by perception component
+    "pose": ["head_pitch_mean", "head_yaw_mean", "head_roll_mean",
+             "head_pitch_sd", "head_yaw_sd", "head_roll_sd", "head_speed"],
+    "gaze": ["gaze_yaw_mean", "gaze_pitch_mean", "gaze_yaw_sd", "gaze_pitch_sd"],
+    "emotion": [f"emo_{e}_mean" for e in EMOTIONS],
+    "au": [f"au_{i}_mean" for i in range(8)],
+    "geometry": ["eye_open_mean", "eye_open_sd", "eye_open_min", "mouth_open_mean", "mouth_open_sd",
+                 "brow_raise_mean", "brow_raise_sd", "brow_gap_mean"],
+    "position": ["face_x_mean", "face_y_mean", "face_size_mean"],
+    "hand": ["data_hand_left", "data_hand_right"],      # the DATASET's hand detector, not ours: off by default
+}
+DEFAULT_GROUPS = "pose,gaze,emotion,au,geometry,position"
+ALL_MODELS = "base,time,lr_now,lr_win,hgb_win,gru,lstm,tcn"
+SEQ_MODELS = ("gru", "lstm", "tcn")
+
+
+# ----------------------------------------------------------------------------------------------- features
+def base_features(d, groups, raw, emb_pcs=None, warmup=20):
+    """One row per second: the chosen feature columns (+ embedding PCs), what every model starts from."""
+    cols = [c for g in groups for c in GROUPS[g]]
+    B = d[cols if raw else [f"z_{c}" for c in cols]].copy()
+    B["seen"] = d.face_frac.fillna(0.0)                     # 0 when the camera had no frame / no face
+    if emb_pcs is not None:
+        E = pd.DataFrame(emb_pcs, index=d.index, columns=[f"pc{i}" for i in range(emb_pcs.shape[1])])
+        if not raw:                                          # same causal per-student z as the other columns
+            E = E.groupby(d.rec, group_keys=False).apply(lambda e: causal_z(e, list(e.columns), warmup))
+        B = B.join(E)
+    return B
+
+
+def window_features(B, rec):
+    """Summaries of each feature over the student's last 30 s, using only the past (trailing windows).
+
+    For every column x, at second k:
+      now     x[k]                                   the current second
+      m10     mean of x[k-9 .. k]                    recent level, less noisy than one second
+      m30     mean of x[k-29 .. k]                   level over the last half minute
+      trend   m10 - mean of x[k-29 .. k-10]          rising or falling: last 10 s vs the 20 s before
+      sd30    sd of x[k-29 .. k]                     how much it moved (fidgeting, looking around)
+    Missing seconds are skipped inside a window (min_periods); a window with too few is empty (-> 0 later).
+    """
+    g = B.groupby(rec)
+    roll = lambda obj, n, mp: obj.rolling(n, min_periods=mp)
+    m10 = roll(g, 10, 3).mean().droplevel(0).reindex(B.index)
+    m30 = roll(g, 30, 10).mean().droplevel(0).reindex(B.index)
+    earlier = roll(g.shift(10).groupby(rec), 20, 5).mean().droplevel(0).reindex(B.index)
+    sd30 = roll(g, 30, 10).std().droplevel(0).reindex(B.index)
+    parts = {"now": B, "m10": m10, "m30": m30, "trend": m10 - earlier, "sd30": sd30}
+    return pd.concat([p.add_suffix(f"__{name}") for name, p in parts.items()], axis=1)
+
+
+def scaler(X, train_rows):
+    """Standardise with training-fold statistics, clip outliers, missing -> 0 (= the training mean)."""
+    mu, sd = X.loc[train_rows].mean(), X.loc[train_rows].std()
+    sd = sd.where(sd > 1e-9, 1.0)
+    return ((X - mu) / sd).clip(-5, 5).fillna(0.0).to_numpy(np.float32)
+
+
+# ----------------------------------------------------------------------------------------- sequence models
+class CausalConv(nn.Module):
+    """1-D convolution over time that only looks back: pad on the left, never the right."""
+    def __init__(self, c_in, c_out, k, dil):
+        super().__init__()
+        self.pad, self.conv = (k - 1) * dil, nn.Conv1d(c_in, c_out, k, dilation=dil)
+
+    def forward(self, x):                                    # x: (batch, channels, time)
+        return self.conv(F.pad(x, (self.pad, 0)))
+
+
+class SeqNet(nn.Module):
+    """(batch, time, features) -> one logit per target, read from the LAST time step (the decision second)."""
+    def __init__(self, kind, n_in, n_out, hidden=32, drop=0.3):
+        super().__init__()
+        self.kind = kind
+        if kind == "tcn":
+            # kernel 3, dilations 1, 2, 4, 8: each output sees 1 + 2 * (1+2+4+8) = 31 s of history
+            layers, c = [], n_in
+            for dil in (1, 2, 4, 8):
+                layers += [CausalConv(c, hidden, 3, dil), nn.ReLU(), nn.Dropout(drop)]
+                c = hidden
+            self.body = nn.Sequential(*layers)
+        else:
+            self.body = (nn.GRU if kind == "gru" else nn.LSTM)(n_in, hidden, batch_first=True)
+        self.head = nn.Sequential(nn.Dropout(drop), nn.Linear(hidden, n_out))
+
+    def forward(self, x):
+        if self.kind == "tcn":
+            h = self.body(x.transpose(1, 2))[:, :, -1]
+        else:
+            h = self.body(x)[0][:, -1]                       # hidden state after reading the whole window
+        return self.head(h)
+
+
+def seq_index(rec, L):
+    """Row i -> the row numbers of its last L seconds (same recording), oldest first; -1 = before the start."""
+    pos = rec.groupby(rec).cumcount().to_numpy()             # second number within the recording
+    back = np.arange(L - 1, -1, -1)                          # L-1, ..., 1, 0 seconds back
+    idx = np.arange(len(rec))[:, None] - back[None, :]
+    return np.where(pos[:, None] - back[None, :] >= 0, idx, -1)
+
+
+def masked_loss(logits, y):
+    """Binary cross-entropy per target over the rows where that target is defined, averaged over targets."""
+    m = ~torch.isnan(y)
+    per = [F.binary_cross_entropy_with_logits(logits[m[:, j], j], y[m[:, j], j])
+           for j in range(y.shape[1]) if m[:, j].any()]
+    return torch.stack(per).mean()
+
+
+def train_seq(kind, A, idx, Y, tr, va, seed, epochs=40, patience=6, batch=256):
+    """Fit one SeqNet on rows `tr`, keep the epoch with the lowest loss on rows `va` (held-out students)."""
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    A = torch.from_numpy(np.vstack([A, np.zeros((1, A.shape[1]), np.float32)]))   # last row = padding (-1)
+    Y = torch.from_numpy(Y.astype(np.float32))
+    net = SeqNet(kind, A.shape[1], Y.shape[1])
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=1e-2)
+    get = lambda rows: A[idx[rows]]                          # (rows, L, features)
+    best, best_state, bad = np.inf, None, 0
+    for ep in range(epochs):
+        net.train()
+        for b in np.array_split(rng.permutation(tr), max(1, len(tr) // batch)):
+            opt.zero_grad()
+            masked_loss(net(get(b)), Y[b]).backward()
+            opt.step()
+        net.eval()
+        with torch.no_grad():
+            v = masked_loss(net(get(va)), Y[va]).item()
+        if v < best - 1e-4:
+            best, best_state, bad = v, copy.deepcopy(net.state_dict()), 0
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+    net.load_state_dict(best_state)
+    net.eval()
+    return net, ep + 1
+
+
+def predict_seq(net, A, idx, rows):
+    A = torch.from_numpy(np.vstack([A, np.zeros((1, A.shape[1]), np.float32)]))
+    with torch.no_grad():
+        return torch.sigmoid(net(A[idx[rows]])).numpy()
+
+
+# ------------------------------------------------------------------------------------------------ metrics
+def fold_mean(y, p, fold, ii=None):
+    """AUROC and AUPRC inside each test fold, averaged over folds.
+
+    Not pooled over folds: each fold's model has its own offset (e.g. a fold whose training students were less
+    bored predicts lower everywhere), and pooling would rank those offsets instead of the seconds. Pooled, even
+    the constant baseline scores ~0.37 instead of 0.5.
+    """
+    ii = np.arange(len(y)) if ii is None else ii
+    r = []
+    for f in np.unique(fold[ii]):
+        j = ii[fold[ii] == f]
+        if 0 < y[j].sum() < len(j):
+            r.append((roc_auc_score(y[j], p[j]), average_precision_score(y[j], p[j])))
+    return np.mean(r, axis=0)
+
+
+def scores(y, p, student, fold, n_boot, seed=0):
+    """Fold-averaged AUROC and AUPRC, 95% CIs from resampling whole students (their seconds are not independent)."""
+    auc, ap = fold_mean(y, p, fold)
+    rows_of = [np.flatnonzero(student == s) for s in np.unique(student)]
+    rng, boot = np.random.default_rng(seed), []
+    for _ in range(n_boot):                                 # same resampled students for every model
+        ii = np.concatenate([rows_of[i] for i in rng.integers(0, len(rows_of), len(rows_of))])
+        boot.append(fold_mean(y, p, fold, ii))
+    lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
+    return dict(auroc=auc, auroc_lo=lo[0], auroc_hi=hi[0], auprc=ap, auprc_lo=lo[1], auprc_hi=hi[1])
+
+
+# --------------------------------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default="data/dipser/dataset")
+    ap.add_argument("--out", default="results/train")
+    ap.add_argument("--tag", default="", help="name for this run's output files (default: from the options)")
+    ap.add_argument("--experiment", type=int, default=3)
+    ap.add_argument("--models", default=ALL_MODELS)
+    ap.add_argument("--groups", default=DEFAULT_GROUPS, help=f"comma list of {', '.join(GROUPS)}")
+    ap.add_argument("--raw", action="store_true", help="raw feature columns instead of per-student z")
+    ap.add_argument("--emb", type=int, default=0, help="add this many PCA components of the embedding")
+    ap.add_argument("--start", type=int, default=30, help="first second of a recording that is used")
+    ap.add_argument("--seq", type=int, default=30, help="seconds of history the sequence models read")
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--boot", type=int, default=500, help="student resamples for the CIs")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--coef", action="store_true", help="print the largest lr_win weights (fit on all data)")
+    a = ap.parse_args()
+    models, groups = a.models.split(","), a.groups.split(",")
+    torch.set_num_threads(max(1, torch.get_num_threads()))
+
+    # ---- load one experiment, keep recordings in time order
+    data = Path(a.data)
+    d = pd.read_csv(data / "seconds.csv.gz")
+    emb = np.load(data / "seconds_emb.npz")["emb"] if a.emb else None
+    keep = (d.experiment == a.experiment).to_numpy()
+    d = d[keep].reset_index(drop=True)
+    emb = emb[keep].astype(np.float32) if emb is not None else None
+    d["rec"] = d.student + "_e" + d.experiment.astype(str)
+    assert (d.groupby("rec").sec.diff().dropna() == 1).all(), "rows must be consecutive seconds per recording"
+    student = d.student.to_numpy()
+    used = (d.sec >= a.start).to_numpy()
+    print(f"experiment {a.experiment}: {d.student.nunique()} students, {len(d)} seconds "
+          f"({used.sum()} from second {a.start} on) | groups {','.join(groups)}"
+          f"{' (raw)' if a.raw else ''}{f' + {a.emb} embedding PCs' if a.emb else ''}")
+    for t in TARGETS:
+        y = d.loc[used, t].dropna()
+        print(f"  {t:10s} {len(y):6d} samples, {y.mean():5.1%} positive")
+
+    folds = list(GroupKFold(n_splits=a.folds).split(d, groups=student))
+    pred = {m: pd.DataFrame(np.nan, index=d.index, columns=TARGETS) for m in models}
+    idx = seq_index(d.rec, a.seq)
+    t0 = time.time()
+    for f, (tr_all, te_all) in enumerate(folds):
+        tr_rows = np.intersect1d(tr_all, np.flatnonzero(used))
+        te_rows = np.intersect1d(te_all, np.flatnonzero(used))
+
+        # ---- features for this fold (embedding PCA is fit on the training students only)
+        pcs = None
+        if emb is not None:
+            ok = np.isfinite(emb).all(1)
+            pca = PCA(a.emb, random_state=a.seed).fit(emb[np.intersect1d(tr_all, np.flatnonzero(ok))])
+            pcs = np.full((len(d), a.emb), np.nan, np.float32)
+            pcs[ok] = pca.transform(emb[ok])
+        B = base_features(d, groups, a.raw, pcs)
+        Xnow = scaler(B, tr_rows)
+        need_win = any(m in models for m in ("lr_win", "hgb_win"))
+        Xwin = scaler(window_features(B, d.rec), tr_rows) if need_win else None
+        Xtime = scaler(d[["sec"]].astype(float), tr_rows)
+
+        # ---- per-target models: fit on the training rows where that target is defined
+        for t in TARGETS:
+            known = d[t].notna().to_numpy()
+            tr, te = tr_rows[known[tr_rows]], te_rows[known[te_rows]]
+            y = d[t].to_numpy()[tr]
+            for m in models:
+                if m == "base":
+                    pred[m].loc[te, t] = y.mean()
+                elif m in ("time", "lr_now", "lr_win"):
+                    X = {"time": Xtime, "lr_now": Xnow, "lr_win": Xwin}[m]
+                    lr = LogisticRegression(C=0.05, max_iter=3000).fit(X[tr], y)
+                    pred[m].loc[te, t] = lr.predict_proba(X[te])[:, 1]
+                elif m == "hgb_win":
+                    hgb = HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=200,
+                                                         min_samples_leaf=100, l2_regularization=1.0,
+                                                         random_state=a.seed).fit(Xwin[tr], y)
+                    pred[m].loc[te, t] = hgb.predict_proba(Xwin[te])[:, 1]
+
+        # ---- sequence models: one multitask network per fold; 20% of training students held out to stop
+        seq = [m for m in models if m in SEQ_MODELS]
+        if seq:
+            rng = np.random.default_rng(a.seed + f)
+            tr_st = np.unique(student[tr_rows])
+            va_st = rng.choice(tr_st, max(1, len(tr_st) // 5), replace=False)
+            va = tr_rows[np.isin(student[tr_rows], va_st)]
+            fit = tr_rows[~np.isin(student[tr_rows], va_st)]
+            Y = d[TARGETS].to_numpy()
+            for m in seq:
+                net, ep = train_seq(m, Xnow, idx, Y, fit, va, a.seed + f)
+                pred[m].loc[te_rows, TARGETS] = predict_seq(net, Xnow, idx, te_rows)
+                print(f"    fold {f + 1} {m}: stopped after {ep} epochs")
+        print(f"  fold {f + 1}/{a.folds} done ({time.time() - t0:.0f} s)")
+
+    # ---- score the out-of-fold predictions (inside each fold, averaged over folds)
+    fold_of = np.zeros(len(d), int)
+    for f, (_, te_all) in enumerate(folds):
+        fold_of[te_all] = f
+    rows = []
+    for m in models:
+        for t in TARGETS:
+            ok = used & d[t].notna().to_numpy()
+            y, p = d[t].to_numpy()[ok].astype(int), pred[m][t].to_numpy()[ok]
+            rows.append(dict(model=m, target=t, n=len(y), pos_rate=y.mean(),
+                             **scores(y, p, student[ok], fold_of[ok], a.boot)))
+    s = pd.DataFrame(rows)
+    tag = a.tag or (f"e{a.experiment}_{'+'.join(groups) if a.groups != DEFAULT_GROUPS else 'default'}"
+                    f"{'_raw' if a.raw else ''}{f'_emb{a.emb}' if a.emb else ''}")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    s.to_csv(out / f"scores_{tag}.csv", index=False)
+    pd.concat([d[["student", "sec"] + TARGETS]] + [pred[m].add_prefix(f"{m}:") for m in models], axis=1) \
+        .to_csv(out / f"preds_{tag}.csv.gz", index=False, float_format="%.4g")
+
+    for metric in ("auroc", "auprc"):
+        print(f"\n{metric.upper()} (95% CI over students), out-of-fold:")
+        print(f"  {'model':8s}" + "".join(f"{t:>21s}" for t in TARGETS))
+        for m in models:
+            r = s[s.model == m].set_index("target")
+            print(f"  {m:8s}" + "".join(f"{r.at[t, metric]:7.3f} [{r.at[t, metric + '_lo']:.2f}, "
+                                         f"{r.at[t, metric + '_hi']:.2f}]" for t in TARGETS))
+    print(f"\n-> {out}/scores_{tag}.csv, preds_{tag}.csv.gz")
+
+    if a.coef:                                       # what the window model leans on (all data, onset 10 s)
+        B = base_features(d, groups, a.raw)
+        W = window_features(B, d.rec)
+        rows_ = np.flatnonzero(used & d.onset_10s.notna().to_numpy())
+        X = scaler(W, rows_)
+        lr = LogisticRegression(C=0.05, max_iter=3000).fit(X[rows_], d.onset_10s.to_numpy()[rows_])
+        c = pd.Series(lr.coef_[0], index=W.columns)
+        print("\nlr_win, onset_10s, largest weights (per SD of the feature; + = more likely to become bored):")
+        for k, v in c.reindex(c.abs().sort_values(ascending=False).index)[:15].items():
+            print(f"  {k:32s} {v:+.3f}")
+
+
+if __name__ == "__main__":
+    main()
