@@ -4,12 +4,14 @@ For every recording fetched by dipser_fetch.py (videos/<rec>/done.json) it reads
   videos/<rec>/images.frames.csv   video frame -> PNG name -> clock time (s since midnight)
   videos/<rec>/extras.tar.gz       metadata/<png name>.json (the dataset's own face analysis) + labels/*.json
   features/<rec>/images.csv        our features from extract_features.py --fps 0 (optional: skipped if missing)
+  features/<rec>/pose.csv, .npz    our body pose from extract_pose.py (optional): body.BODY_COLUMNS, keypoints
 and writes
   aligned/<rec>/frames.csv.gz      one row per video frame: ids, clock, t, dt, our features, meta_* columns,
                                    att_<rater> / emo_<rater> label in force at that frame, bored_self
   aligned/<rec>/meta_body.npz      body_pose (frames, 33, 4: x, y, z, visibility) from the metadata
   aligned/summary.csv              one row per recording: frame timing, face coverage, label coverage,
-                                   correlation of our head pose with the dataset's
+                                   correlation of our head pose with the dataset's; with pose.npz also how
+                                   far our body landmarks are from the dataset's (body_* columns)
 
 Frame time comes from frames.csv, never from the mp4: the mp4 is written at a nominal 10 fps but the camera ran at
 5.7-9 fps with gaps. Our features join on frame_idx == video_frame (extract_features.py --fps 0 keeps every frame;
@@ -76,6 +78,28 @@ def body_pose(d):
     return a
 
 
+def body_check(npz, frame_idx, meta_poses):
+    """Our body landmarks vs the dataset's (both MediaPipe 33-point, 0-1 image coordinates), per frame.
+
+    body_same     share of frames (both found) where the noses are < 0.1 image widths apart: same person
+    body_nose_d   median nose distance, image widths;  body_sh_d: same for the shoulder midpoint
+    r_body_*      correlation over time of the shoulder midpoint y and the nose y (posture changes agree?)
+    """
+    z = np.load(npz)
+    ours = pd.DataFrame(z["keypoints"].reshape(len(z["frame_idx"]), -1).astype(np.float32),
+                        index=z["frame_idx"]).reindex(frame_idx).to_numpy().reshape(-1, 33, 4)
+    them = meta_poses.astype(np.float32)
+    mid = lambda a: (a[:, 11, :2] + a[:, 12, :2]) / 2
+    dn = np.hypot(*(ours[:, 0, :2] - them[:, 0, :2]).T)
+    ds = np.hypot(*(mid(ours) - mid(them)).T)
+    ok = np.isfinite(dn)
+    r = lambda a, b: round(float(pd.Series(a).corr(pd.Series(b))), 2)
+    return dict(body_same=round(float((dn[ok] < 0.1).mean()), 3) if ok.any() else np.nan,
+                body_nose_d=round(float(np.nanmedian(dn)), 3) if ok.any() else np.nan,
+                body_sh_d=round(float(np.nanmedian(ds)), 3) if ok.any() else np.nan,
+                r_body_sh_y=r(mid(ours)[:, 1], mid(them)[:, 1]), r_body_nose_y=r(ours[:, 0, 1], them[:, 0, 1]))
+
+
 def align(rec_dir, rel, feat_root):
     g, e, s = map(int, dipser.REC_RE.search(rel.as_posix()).groups())
     fr = pd.read_csv(rec_dir / "images.frames.csv")
@@ -93,6 +117,11 @@ def align(rec_dir, rel, feat_root):
         ft = pd.read_csv(feat_csv).drop(columns=["clip_id", "t_sec"], errors="ignore")
         n_feat = len(ft)
         df = df.merge(ft, on="frame_idx", how="left")
+
+    pose_csv = feat_root / rel / "pose.csv" if feat_root else None
+    has_pose = bool(pose_csv and pose_csv.exists())
+    if has_pose:
+        df = df.merge(pd.read_csv(pose_csv), on="frame_idx", how="left")
 
     df = pd.concat([df, pd.DataFrame([meta_row(meta.get(k)) for k in stems], index=df.index)], axis=1)
 
@@ -114,6 +143,9 @@ def align(rec_dir, rel, feat_root):
         summ.update(feat_rows=n_feat, face_ours=round(df.face_detected.mean(), 3))
         for k in ("pitch", "yaw", "roll"):
             summ[f"r_{k}"] = round(df[f"head_{k}"].corr(df[f"meta_head_{k}"]), 2)
+    if has_pose:
+        summ.update(body_ours=round(df.body_detected.mean(), 3), **body_check(feat_root / rel / "pose.npz",
+                                                                             df.frame_idx.values, poses))
     if ev is not None and len(ev):
         summ["labels_from_s"] = round(ev.t.min() - df.clock.iloc[0], 1)     # first label relative to first frame
     if "bored_self" in df:
@@ -172,6 +204,11 @@ def main():
         for k in ("pitch", "yaw", "roll"):
             c = s[f"r_{k}"]
             print(f"  {k:5s} {c.median():.2f} [{c.min():.2f}, {c.max():.2f}]")
+    if "body_same" in s:
+        b = s[s.body_same.notna()]
+        print(f"body pose, ours vs dataset ({len(b)} recordings, median [min, max]):")
+        for k in ("body_ours", "body_same", "body_nose_d", "body_sh_d", "r_body_sh_y", "r_body_nose_y"):
+            print(f"  {k:13s} {b[k].median():.3f} [{b[k].min():.3f}, {b[k].max():.3f}]")
 
 
 if __name__ == "__main__":

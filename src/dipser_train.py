@@ -21,14 +21,34 @@ Features: the z_ columns (each student relative to their own past, causal) of th
 can learn "who", which a student-disjoint split punishes). --emb K adds K PCA components of the 1280-d backbone
 embedding (PCA fit on the training fold only, then causal per-student z, like the others).
 
+--band W leaves out the seconds whose onset is just past the horizon: for onset_<H>s, seconds with H <
+time_to_bored <= H + W get no label (neither positive nor negative), in training and in scoring. Self-reported
+switch times are late or early by several seconds, so those seconds are the ones most likely mislabelled 0. The
+positives (time_to_bored <= H) are unchanged; the task becomes "within H s" vs "more than H + W s away".
+
 Evaluation: GroupKFold by student (no student in both train and test). AUROC and AUPRC are computed inside each
 test fold and averaged over folds (see fold_mean), with a 95% CI from resampling students. Only seconds >= --start
 are used, so the causal z-scores (20 s warm-up) and the 30 s windows have history.
 
+Within-student scores (ws_ columns, separate table): AUROC over ONE recording's own seconds (one student in one
+experiment), averaged over the recordings that have both classes for that target. It asks "when is this student bored / about to be", with every
+difference between students removed; the fold scores above mix that with "which students". 95% CI from resampling
+those students.
+
   python src/dipser_train.py                                     # all models, default feature groups
   python src/dipser_train.py --models lr_win --groups pose       # one group alone (ablation)
   python src/dipser_train.py --models lr_win,gru --emb 32 --tag emb32
+  python src/dipser_train.py --band 10                            # ignore the 10 s just past each horizon
   python src/dipser_train.py --models lr_win --coef               # + the window model's largest weights
+  python src/dipser_train.py --target enjoyment                   # another self-reported state (see retarget)
+  python src/dipser_train.py --experiment 2 --clock               # + time into the recording as a feature
+  python src/dipser_train.py --experiment 2,3                     # train on both; scored overall and per experiment
+
+--clock adds the second number (time into the recording) to every model's features, so face models are compared
+with the time model on equal terms: does the face add anything beyond "how far into the session"?
+
+--experiment 2,3 pools experiments. The same student's recordings always share a fold. Scores are written for
+all rows (exp "all") and for each experiment's rows (exp "2", "3"), comparable with single-experiment runs.
 """
 import argparse, copy, sys, time
 from pathlib import Path
@@ -54,6 +74,9 @@ GROUPS = {                                    # per-second columns of dipser_dat
     "geometry": ["eye_open_mean", "eye_open_sd", "eye_open_min", "mouth_open_mean", "mouth_open_sd",
                  "brow_raise_mean", "brow_raise_sd", "brow_gap_mean"],
     "position": ["face_x_mean", "face_y_mean", "face_size_mean"],
+    "body": [f"{c}_mean" for c in ("shoulder_w", "shoulder_x", "shoulder_y", "shoulder_tilt", "neck",
+                                    "head_lean", "hand_face", "hands_visible")]
+            + [f"{c}_sd" for c in ("shoulder_x", "shoulder_y", "shoulder_tilt", "neck", "head_lean", "hand_face")],
     "hand": ["data_hand_left", "data_hand_right"],      # the DATASET's hand detector, not ours: off by default
 }
 DEFAULT_GROUPS = "pose,gaze,emotion,au,geometry,position"
@@ -62,11 +85,54 @@ SEQ_MODELS = ("gru", "lstm", "tcn")
 
 
 # ----------------------------------------------------------------------------------------------- features
-def base_features(d, groups, raw, emb_pcs=None, warmup=20):
+SELF_EMOTIONS = {"enjoyment": 9, "hope": 8, "pride": 7, "relief": 6, "anger": 5, "anxiety": 4, "shame": 3,
+                 "despair": 2, "boredom": 1}
+TARGET_STATES = list(SELF_EMOTIONS) + ["positive", "low_attention"]
+
+
+def retarget(d, state):
+    """Overwrite bored_now / time_to_bored / onset_<H>s IN PLACE for another self-reported state, so the rest of
+    the script runs unchanged (the column names keep saying "bored"). Built per second from the emo_self /
+    att_self codes in force at each decision time, so switch times are to the second (the boredom columns from
+    dipser_dataset.py use the exact report times; on boredom the two agree to within 1 s).
+      <emotion>       emo_self is that emotion
+      positive        enjoyment, hope, pride or relief
+      low_attention   self-rated attention 1 or 2 (of 1-5, 5 = maximum)
+    """
+    if state == "low_attention":
+        raw, on = d.att_self, d.att_self <= 2
+    else:
+        codes = [9, 8, 7, 6] if state == "positive" else [SELF_EMOTIONS[state]]
+        raw, on = d.emo_self, d.emo_self.isin(codes)
+    s = np.where(raw.isna(), np.nan, on.astype(float))
+    d["bored_now"] = s
+    ttb = np.full(len(d), np.nan)
+    for _, ii in d.groupby("rec").indices.items():           # rows are consecutive seconds of one recording
+        x = s[ii]
+        nxt, out = np.nan, np.full(len(ii), np.nan)
+        for k in range(len(ii) - 1, -1, -1):                 # time until the next second in the state
+            if x[k] == 1:
+                nxt = k
+            elif x[k] == 0 and np.isfinite(nxt):
+                out[k] = nxt - k
+        ttb[ii] = out
+    d["time_to_bored"] = ttb
+    last = d.groupby("rec").sec.transform("max").to_numpy()
+    for H in HORIZONS:
+        y = np.full(len(d), np.nan)
+        free = s == 0
+        y[free & (ttb <= H)] = 1
+        y[free & ~(ttb <= H) & (d.sec.to_numpy() + H <= last)] = 0
+        d[f"onset_{H}s"] = y
+
+
+def base_features(d, groups, raw, emb_pcs=None, warmup=20, clock=False):
     """One row per second: the chosen feature columns (+ embedding PCs), what every model starts from."""
     cols = [c for g in groups for c in GROUPS[g]]
     B = d[cols if raw else [f"z_{c}" for c in cols]].copy()
     B["seen"] = d.face_frac.fillna(0.0)                     # 0 when the camera had no frame / no face
+    if clock:
+        B["clock"] = d.sec.astype(float)                    # time into the recording (not z-scored: it only rises)
     if emb_pcs is not None:
         E = pd.DataFrame(emb_pcs, index=d.index, columns=[f"pc{i}" for i in range(emb_pcs.shape[1])])
         if not raw:                                          # same causal per-student z as the other columns
@@ -219,18 +285,39 @@ def scores(y, p, student, fold, n_boot, seed=0):
     return dict(auroc=auc, auroc_lo=lo[0], auroc_hi=hi[0], auprc=ap, auprc_lo=lo[1], auprc_hi=hi[1])
 
 
+def within_student(y, p, student, n_boot, seed=0):
+    """AUROC inside each unit's own seconds (pass the recording), averaged over units with both classes; CI over
+    units."""
+    per = []
+    for s in np.unique(student):
+        j = student == s
+        if 0 < y[j].sum() < j.sum():
+            per.append(roc_auc_score(y[j], p[j]) if np.ptp(p[j]) > 0 else 0.5)   # constant -> chance
+    per = np.array(per)
+    if not len(per):
+        return dict(ws_auroc=np.nan, ws_lo=np.nan, ws_hi=np.nan, ws_students=0)
+    rng = np.random.default_rng(seed)
+    boot = per[rng.integers(0, len(per), (n_boot, len(per)))].mean(1)
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    return dict(ws_auroc=per.mean(), ws_lo=lo, ws_hi=hi, ws_students=len(per))
+
+
 # --------------------------------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data/dipser/dataset")
     ap.add_argument("--out", default="results/train")
     ap.add_argument("--tag", default="", help="name for this run's output files (default: from the options)")
-    ap.add_argument("--experiment", type=int, default=3)
+    ap.add_argument("--experiment", default="3", help="experiment number, or a comma list to pool, e.g. 2,3")
+    ap.add_argument("--clock", action="store_true", help="add time into the recording to every model's features")
     ap.add_argument("--models", default=ALL_MODELS)
     ap.add_argument("--groups", default=DEFAULT_GROUPS, help=f"comma list of {', '.join(GROUPS)}")
     ap.add_argument("--raw", action="store_true", help="raw feature columns instead of per-student z")
     ap.add_argument("--emb", type=int, default=0, help="add this many PCA components of the embedding")
     ap.add_argument("--start", type=int, default=30, help="first second of a recording that is used")
+    ap.add_argument("--target", default="boredom", choices=TARGET_STATES,
+                    help="self-reported state to detect / forecast (see retarget)")
+    ap.add_argument("--band", type=int, default=0, help="unlabelled seconds just past each horizon")
     ap.add_argument("--seq", type=int, default=30, help="seconds of history the sequence models read")
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--boot", type=int, default=500, help="student resamples for the CIs")
@@ -244,16 +331,24 @@ def main():
     data = Path(a.data)
     d = pd.read_csv(data / "seconds.csv.gz")
     emb = np.load(data / "seconds_emb.npz")["emb"] if a.emb else None
-    keep = (d.experiment == a.experiment).to_numpy()
+    exps = [int(e) for e in a.experiment.split(",")]
+    keep = d.experiment.isin(exps).to_numpy()
     d = d[keep].reset_index(drop=True)
     emb = emb[keep].astype(np.float32) if emb is not None else None
     d["rec"] = d.student + "_e" + d.experiment.astype(str)
     assert (d.groupby("rec").sec.diff().dropna() == 1).all(), "rows must be consecutive seconds per recording"
-    student = d.student.to_numpy()
+    if a.target != "boredom":
+        retarget(d, a.target)
+    if a.band:                                   # unlabel the ambiguous seconds just past each horizon
+        for H in HORIZONS:
+            amb = (d.time_to_bored > H) & (d.time_to_bored <= H + a.band)
+            d.loc[amb, f"onset_{H}s"] = np.nan
+    student, recs, exp_of = d.student.to_numpy(), d.rec.to_numpy(), d.experiment.to_numpy()
     used = (d.sec >= a.start).to_numpy()
-    print(f"experiment {a.experiment}: {d.student.nunique()} students, {len(d)} seconds "
+    print(f"experiment {a.experiment}: {d.student.nunique()} students, {d.rec.nunique()} recordings, {len(d)} seconds "
           f"({used.sum()} from second {a.start} on) | groups {','.join(groups)}"
-          f"{' (raw)' if a.raw else ''}{f' + {a.emb} embedding PCs' if a.emb else ''}")
+          f"{' (raw)' if a.raw else ''}{f' + {a.emb} embedding PCs' if a.emb else ''}"
+          f"{f' | band {a.band} s' if a.band else ''}{' | + clock' if a.clock else ''}")
     for t in TARGETS:
         y = d.loc[used, t].dropna()
         print(f"  {t:10s} {len(y):6d} samples, {y.mean():5.1%} positive")
@@ -273,7 +368,7 @@ def main():
             pca = PCA(a.emb, random_state=a.seed).fit(emb[np.intersect1d(tr_all, np.flatnonzero(ok))])
             pcs = np.full((len(d), a.emb), np.nan, np.float32)
             pcs[ok] = pca.transform(emb[ok])
-        B = base_features(d, groups, a.raw, pcs)
+        B = base_features(d, groups, a.raw, pcs, clock=a.clock)
         Xnow = scaler(B, tr_rows)
         need_win = any(m in models for m in ("lr_win", "hgb_win"))
         Xwin = scaler(window_features(B, d.rec), tr_rows) if need_win else None
@@ -316,33 +411,50 @@ def main():
     fold_of = np.zeros(len(d), int)
     for f, (_, te_all) in enumerate(folds):
         fold_of[te_all] = f
+    subsets = [("all", np.ones(len(d), bool))]
+    if len(exps) > 1:
+        subsets += [(str(e), exp_of == e) for e in exps]
     rows = []
-    for m in models:
-        for t in TARGETS:
-            ok = used & d[t].notna().to_numpy()
-            y, p = d[t].to_numpy()[ok].astype(int), pred[m][t].to_numpy()[ok]
-            rows.append(dict(model=m, target=t, n=len(y), pos_rate=y.mean(),
-                             **scores(y, p, student[ok], fold_of[ok], a.boot)))
-    s = pd.DataFrame(rows)
-    tag = a.tag or (f"e{a.experiment}_{'+'.join(groups) if a.groups != DEFAULT_GROUPS else 'default'}"
-                    f"{'_raw' if a.raw else ''}{f'_emb{a.emb}' if a.emb else ''}")
+    for name, sub in subsets:
+        for m in models:
+            for t in TARGETS:
+                ok = sub & used & d[t].notna().to_numpy()
+                y, p = d[t].to_numpy()[ok].astype(int), pred[m][t].to_numpy()[ok]
+                rows.append(dict(exp=name, model=m, target=t, n=len(y), pos_rate=y.mean(),
+                                 **scores(y, p, student[ok], fold_of[ok], a.boot),
+                                 **within_student(y, p, recs[ok], a.boot)))
+    S = pd.DataFrame(rows)
+    tag = a.tag or (f"e{a.experiment.replace(',', '+')}_{'+'.join(groups) if a.groups != DEFAULT_GROUPS else 'default'}"
+                    f"{'_raw' if a.raw else ''}{f'_emb{a.emb}' if a.emb else ''}{f'_band{a.band}' if a.band else ''}{'_clock' if a.clock else ''}"
+                    f"{f'_{a.target}' if a.target != 'boredom' else ''}")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    s.to_csv(out / f"scores_{tag}.csv", index=False)
+    S.to_csv(out / f"scores_{tag}.csv", index=False)
     pd.concat([d[["student", "sec"] + TARGETS]] + [pred[m].add_prefix(f"{m}:") for m in models], axis=1) \
         .to_csv(out / f"preds_{tag}.csv.gz", index=False, float_format="%.4g")
 
-    for metric in ("auroc", "auprc"):
-        print(f"\n{metric.upper()} (95% CI over students), out-of-fold:")
+    for name, _ in subsets:
+        s = S[S.exp == name]
+        if len(subsets) > 1:
+            print(f"\n======== scored on experiment {name}")
+        for metric in ("auroc", "auprc"):
+            print(f"\n{metric.upper()} (95% CI over students), out-of-fold:")
+            print(f"  {'model':8s}" + "".join(f"{t:>21s}" for t in TARGETS))
+            for m in models:
+                r = s[s.model == m].set_index("target")
+                print(f"  {m:8s}" + "".join(f"{r.at[t, metric]:7.3f} [{r.at[t, metric + '_lo']:.2f}, "
+                                             f"{r.at[t, metric + '_hi']:.2f}]" for t in TARGETS))
+        print("\nWITHIN-STUDENT AUROC (each recording's own seconds, averaged over recordings with both classes):")
         print(f"  {'model':8s}" + "".join(f"{t:>21s}" for t in TARGETS))
+        print(f"  {'recs':8s}" + "".join(f"{int(s[s.target == t].ws_students.iloc[0]):>21d}" for t in TARGETS))
         for m in models:
             r = s[s.model == m].set_index("target")
-            print(f"  {m:8s}" + "".join(f"{r.at[t, metric]:7.3f} [{r.at[t, metric + '_lo']:.2f}, "
-                                         f"{r.at[t, metric + '_hi']:.2f}]" for t in TARGETS))
+            print(f"  {m:8s}" + "".join(f"{r.at[t, 'ws_auroc']:7.3f} [{r.at[t, 'ws_lo']:.2f}, "
+                                         f"{r.at[t, 'ws_hi']:.2f}]" for t in TARGETS))
     print(f"\n-> {out}/scores_{tag}.csv, preds_{tag}.csv.gz")
 
     if a.coef:                                       # what the window model leans on (all data, onset 10 s)
-        B = base_features(d, groups, a.raw)
+        B = base_features(d, groups, a.raw, clock=a.clock)
         W = window_features(B, d.rec)
         rows_ = np.flatnonzero(used & d.onset_10s.notna().to_numpy())
         X = scaler(W, rows_)

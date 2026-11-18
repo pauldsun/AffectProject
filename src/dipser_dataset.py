@@ -16,6 +16,9 @@ Features per second (from our extractor only, unless the name starts with data_)
   <f>_sd   for the moving ones           head angles, gaze, eye/mouth opening, brow raise
   eye_open_min                           blinks / closing eyes
   head_speed                             median angular speed of the head, deg/s, from the true frame times
+  body_frac                              share of frames with our body pose on the student (extract_pose.py)
+  <b>_mean for every body feature         over the frames with a body pose (body.BODY_COLUMNS)
+  <b>_sd   for the moving ones           shoulder position / tilt, head lean, hand-to-face: fidgeting
   data_hand_left, data_hand_right        share of frames where the DATASET's detector sees a hand (posture
                                          stand-in until we run our own pose; keep separate in ablations)
   z_<col>                                the same, relative to this student's own past: (x - mean) / sd over
@@ -23,6 +26,8 @@ Features per second (from our extractor only, unless the name starts with data_)
                                          first --warmup seconds. Removes "who" so a model must learn "when".
 
 Targets (from the self-report label change points, at the decision time t = k+1):
+  emo_self, att_self raw self-report codes in force at the decision time (emotion 1-9, attention 1-5), so
+                     dipser_train.py --target can build the same targets for other states
   bored_now          1 / 0                       label in force at the decision time
   time_to_bored      s until the next switch to boredom (empty if none before the recording ends); only
                      defined while not bored
@@ -39,9 +44,12 @@ import numpy as np, pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dipser
 from features import FEATURE_COLUMNS
+from body import BODY_COLUMNS
 
 HORIZONS = (5, 10, 15, 30)
 SKIP = {"face_detected", "n_faces"}                       # covered by face_frac
+BODY_SKIP = {"body_detected", "n_bodies"}                 # covered by body_frac
+BODY_MOVING = ["shoulder_x", "shoulder_y", "shoulder_tilt", "neck", "head_lean", "hand_face"]
 MOVING = ["head_pitch", "head_yaw", "head_roll", "gaze_yaw", "gaze_pitch", "eye_open", "mouth_open", "brow_raise"]
 
 
@@ -73,6 +81,13 @@ def per_second(fr):
     d = np.hypot(f.head_pitch.diff(), f.head_yaw.diff()) / f.t.diff()
     d[f.frame_idx.diff() != 1] = np.nan                   # only across directly consecutive frames
     out["head_speed"] = d.groupby(kf).median()
+    if "body_detected" in fr:                             # our body pose (extract_pose.py), over its own frames
+        body = fr.body_detected == 1
+        b, kb = fr[body], k[body]
+        out["body_frac"] = body.groupby(k).mean().reindex(out.index)
+        bcols = [c for c in BODY_COLUMNS if c not in BODY_SKIP]
+        out = out.join(b[bcols].groupby(kb).mean().add_suffix("_mean")).join(
+            b[BODY_MOVING].groupby(kb).std().add_suffix("_sd"))
     for side in ("left", "right"):
         col = f"meta_hand_{side}"
         if col in fr:
@@ -96,8 +111,10 @@ def targets(ev, clock0, n_sec):
     if ev.empty:
         return out
     emo = ev.dropna(subset=["emotion"]).sort_values(["t", "order"], kind="stable")
-    now = dipser.values_at(ev, t_dec)["emo_self"]
-    out["bored_now"] = np.where(np.isnan(now), np.nan, (now == dipser.BOREDOM).astype(float))
+    lab = dipser.values_at(ev, t_dec)
+    now = lab["emo_self"]
+    out["emo_self"], out["att_self"] = now, lab["att_self"]   # raw self-report codes, for other targets
+    out["bored_now"] =np.where(np.isnan(now), np.nan, (now == dipser.BOREDOM).astype(float))
     # switches into / out of boredom, as times
     b = (emo.emotion.values == dipser.BOREDOM)
     tt = emo.t.values
@@ -127,7 +144,7 @@ def build(rec, root, warmup):
     fr = pd.read_csv(root / "aligned" / rec / "frames.csv.gz")
     g, e, s = map(int, dipser.REC_RE.search(rec.as_posix()).groups())
     sec = per_second(fr)
-    zcols = [c for c in sec if c not in ("n_frames", "face_frac")]   # face_frac is ~always 1: no spread
+    zcols = [c for c in sec if c not in ("n_frames", "face_frac", "body_frac")]   # face_frac is ~always 1: no spread
     sec = sec.join(causal_z(sec, zcols, warmup))
     ev = self_events(root / "videos" / rec / "extras.tar.gz")
     sec = sec.join(targets(ev, fr.clock.iloc[0], len(sec)))
