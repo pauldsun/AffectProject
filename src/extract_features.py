@@ -4,7 +4,7 @@ Writes one CSV per video (FEATURE_COLUMNS + clip/frame/time) and a matching .npz
 frame, the raw 98-point landmarks and the 1280-d multitask backbone embedding (float16; NaN rows
 where no face). --no-landmarks / --no-embeddings drop either. Existing outputs are skipped, so an interrupted
 run (e.g. Colab disconnect) resumes where it stopped."""
-import argparse, os, sys, time
+import argparse, os, re, sys, time
 from pathlib import Path
 import cv2, numpy as np, pandas as pd
 from tqdm import tqdm
@@ -66,10 +66,11 @@ def main():
     ap.add_argument("--no-landmarks", action="store_true", help="don't save raw landmarks in the .npz")
     ap.add_argument("--no-embeddings", action="store_true", help="don't save backbone embeddings in the .npz")
     ap.add_argument("--overwrite", action="store_true", help="redo videos that already have output")
+    ap.add_argument("--include", default="", help="only videos whose path matches this regex, e.g. 'experiment_08/subject_'")
     args = ap.parse_args()
 
     out_root = Path(args.out).resolve()
-    jobs = [(v, out_root / stem) for v, stem in find_videos(args.inputs)]
+    jobs = [(v, out_root / stem) for v, stem in find_videos(args.inputs) if re.search(args.include, v.as_posix())]
     todo = [(v, o) for v, o in jobs if args.overwrite or not o.with_suffix(".csv").exists()]
     print(f"{len(jobs)} videos found, {len(jobs) - len(todo)} already done, {len(todo)} to process")
     if not todo:

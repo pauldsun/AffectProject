@@ -21,6 +21,14 @@ Features: the z_ columns (each student relative to their own past, causal) of th
 can learn "who", which a student-disjoint split punishes). --emb K adds K PCA components of the 1280-d backbone
 embedding (PCA fit on the training fold only, then causal per-student z, like the others).
 
+--shift S trains and scores on the label reported S s LATER (each recording's label timeline moved S s earlier;
+the last S s of a recording get no label). If self-reports lag what the face shows, detection peaks at some S > 0:
+a data-driven estimate of the reporting delay. S < 0 is the control (labels moved later).
+
+--margin M leaves out the bored_now seconds within M s of any reported switch (in or out of the state), in training
+and scoring; windows of nearby switches merge. Self-reports were made the next day, one frame per second, so a
+switch's exact second is uncertain. Scores are then on an easier subset: compare models on the same --margin.
+
 --band W leaves out the seconds whose onset is just past the horizon: for onset_<H>s, seconds with H <
 time_to_bored <= H + W get no label (neither positive nor negative), in training and in scoring. Self-reported
 switch times are late or early by several seconds, so those seconds are the ones most likely mislabelled 0. The
@@ -43,6 +51,16 @@ those students.
   python src/dipser_train.py --target enjoyment                   # another self-reported state (see retarget)
   python src/dipser_train.py --experiment 2 --clock               # + time into the recording as a feature
   python src/dipser_train.py --experiment 2,3                     # train on both; scored overall and per experiment
+  python src/dipser_train.py --experiment 2,3 --target expert_e3  # an expert annotator's boredom instead of self
+  python src/dipser_train.py --experiment 2,3 --shift 5           # the label reported 5 s later
+
+--test-experiment E is a transfer test: models are fit on the --experiment rows only and scored on experiment E's
+rows only (--data can list several dataset folders, e.g. data/dipser/dataset,data/dipser/dataset_exp8). With the
+usual folds the test students are held out too (new setting AND new people; a test student's own training-experiment
+rows are not used). --folds 1 fits once on every training-experiment row (new setting, same people). The per-student
+z features make both possible: each student is compared with their own past in the test experiment.
+
+  python src/dipser_train.py --data data/dipser/dataset,data/dipser/dataset_exp8 --experiment 2,3 --test-experiment 8
 
 --clock adds the second number (time into the recording) to every model's features, so face models are compared
 with the time model on equal terms: does the face add anything beyond "how far into the session"?
@@ -87,7 +105,8 @@ SEQ_MODELS = ("gru", "lstm", "tcn")
 # ----------------------------------------------------------------------------------------------- features
 SELF_EMOTIONS = {"enjoyment": 9, "hope": 8, "pride": 7, "relief": 6, "anger": 5, "anxiety": 4, "shame": 3,
                  "despair": 2, "boredom": 1}
-TARGET_STATES = list(SELF_EMOTIONS) + ["positive", "low_attention"]
+EXPERTS = ("e1", "e2", "e3", "e4", "e5")
+TARGET_STATES = list(SELF_EMOTIONS) + ["positive", "low_attention"] + [f"expert_{e}" for e in EXPERTS] + ["expert_majority"]
 
 
 def retarget(d, state):
@@ -98,8 +117,17 @@ def retarget(d, state):
       <emotion>       emo_self is that emotion
       positive        enjoyment, hope, pride or relief
       low_attention   self-rated attention 1 or 2 (of 1-5, 5 = maximum)
+      expert_e<i>     boredom as labelled by expert annotator i (from the video, not the student)
+      expert_majority boredom by at least half of the experts who rated that second
     """
-    if state == "low_attention":
+    if state == "expert_majority":
+        E = d[[f"emo_{e}" for e in EXPERTS]]
+        raw = E.notna().sum(1).where(lambda n: n > 0)
+        on = (E == 1).sum(1) / raw >= 0.5
+    elif state.startswith("expert_"):
+        raw = d[f"emo_{state[7:]}"]
+        on = raw == 1
+    elif state == "low_attention":
         raw, on = d.att_self, d.att_self <= 2
     else:
         codes = [9, 8, 7, 6] if state == "positive" else [SELF_EMOTIONS[state]]
@@ -270,7 +298,7 @@ def fold_mean(y, p, fold, ii=None):
         j = ii[fold[ii] == f]
         if 0 < y[j].sum() < len(j):
             r.append((roc_auc_score(y[j], p[j]), average_precision_score(y[j], p[j])))
-    return np.mean(r, axis=0)
+    return np.mean(r, axis=0) if r else np.full(2, np.nan)   # no fold with both classes (e.g. a resample)
 
 
 def scores(y, p, student, fold, n_boot, seed=0):
@@ -281,7 +309,7 @@ def scores(y, p, student, fold, n_boot, seed=0):
     for _ in range(n_boot):                                 # same resampled students for every model
         ii = np.concatenate([rows_of[i] for i in rng.integers(0, len(rows_of), len(rows_of))])
         boot.append(fold_mean(y, p, fold, ii))
-    lo, hi = np.percentile(boot, [2.5, 97.5], axis=0)
+    lo, hi = np.nanpercentile(boot, [2.5, 97.5], axis=0)
     return dict(auroc=auc, auroc_lo=lo[0], auroc_hi=hi[0], auprc=ap, auprc_lo=lo[1], auprc_hi=hi[1])
 
 
@@ -305,10 +333,12 @@ def within_student(y, p, student, n_boot, seed=0):
 # --------------------------------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", default="data/dipser/dataset")
+    ap.add_argument("--data", default="data/dipser/dataset", help="dataset folder, or a comma list to concatenate")
     ap.add_argument("--out", default="results/train")
     ap.add_argument("--tag", default="", help="name for this run's output files (default: from the options)")
     ap.add_argument("--experiment", default="3", help="experiment number, or a comma list to pool, e.g. 2,3")
+    ap.add_argument("--test-experiment", type=int, default=0,
+                    help="transfer: fit on --experiment rows only, score on this experiment's rows only (see above)")
     ap.add_argument("--clock", action="store_true", help="add time into the recording to every model's features")
     ap.add_argument("--models", default=ALL_MODELS)
     ap.add_argument("--groups", default=DEFAULT_GROUPS, help=f"comma list of {', '.join(GROUPS)}")
@@ -317,6 +347,8 @@ def main():
     ap.add_argument("--start", type=int, default=30, help="first second of a recording that is used")
     ap.add_argument("--target", default="boredom", choices=TARGET_STATES,
                     help="self-reported state to detect / forecast (see retarget)")
+    ap.add_argument("--shift", type=int, default=0, help="use the label reported this many s later (see above)")
+    ap.add_argument("--margin", type=int, default=0, help="unlabelled seconds either side of each switch (see above)")
     ap.add_argument("--band", type=int, default=0, help="unlabelled seconds just past each horizon")
     ap.add_argument("--seq", type=int, default=30, help="seconds of history the sequence models read")
     ap.add_argument("--folds", type=int, default=5)
@@ -328,32 +360,54 @@ def main():
     torch.set_num_threads(max(1, torch.get_num_threads()))
 
     # ---- load one experiment, keep recordings in time order
-    data = Path(a.data)
-    d = pd.read_csv(data / "seconds.csv.gz")
-    emb = np.load(data / "seconds_emb.npz")["emb"] if a.emb else None
+    parts = [Path(p) for p in a.data.split(",")]
+    d = pd.concat([pd.read_csv(p / "seconds.csv.gz") for p in parts], ignore_index=True)
+    emb = np.concatenate([np.load(p / "seconds_emb.npz")["emb"] for p in parts]) if a.emb else None
     exps = [int(e) for e in a.experiment.split(",")]
-    keep = d.experiment.isin(exps).to_numpy()
+    test_e = a.test_experiment
+    assert test_e not in exps, "--test-experiment must not be one of the training experiments"
+    keep = d.experiment.isin(exps + ([test_e] if test_e else [])).to_numpy()
     d = d[keep].reset_index(drop=True)
     emb = emb[keep].astype(np.float32) if emb is not None else None
     d["rec"] = d.student + "_e" + d.experiment.astype(str)
     assert (d.groupby("rec").sec.diff().dropna() == 1).all(), "rows must be consecutive seconds per recording"
-    if a.target != "boredom":
+    if a.shift:                                  # label timelines S s earlier: row k gets the codes in force at k + S
+        codes = [c for c in (f"{f}_{r}" for f in ("emo", "att") for r in ("self",) + EXPERTS) if c in d]
+        d[codes] = d.groupby("rec")[codes].shift(-a.shift)
+    if a.target != "boredom" or a.shift:
         retarget(d, a.target)
+    if a.margin:                                 # unlabel bored_now near every reported switch
+        b = d.bored_now.to_numpy()
+        prev = d.groupby("rec").bored_now.shift(1).to_numpy()
+        sw = np.flatnonzero(np.isfinite(b) & np.isfinite(prev) & (b != prev))
+        near = np.zeros(len(d), bool)
+        recs_ = d.rec.to_numpy()
+        for k in sw:                                 # the switch happened between rows k-1 and k
+            lo_, hi_ = max(0, k - a.margin), min(len(d), k + a.margin)
+            near[lo_:hi_] |= recs_[lo_:hi_] == recs_[k]
+        d.loc[near, "bored_now"] = np.nan
     if a.band:                                   # unlabel the ambiguous seconds just past each horizon
         for H in HORIZONS:
             amb = (d.time_to_bored > H) & (d.time_to_bored <= H + a.band)
             d.loc[amb, f"onset_{H}s"] = np.nan
     student, recs, exp_of = d.student.to_numpy(), d.rec.to_numpy(), d.experiment.to_numpy()
     used = (d.sec >= a.start).to_numpy()
-    print(f"experiment {a.experiment}: {d.student.nunique()} students, {d.rec.nunique()} recordings, {len(d)} seconds "
+    print(f"experiment {a.experiment}{f' -> test on {test_e}' if test_e else ''}: {d.student.nunique()} students, {d.rec.nunique()} recordings, {len(d)} seconds "
           f"({used.sum()} from second {a.start} on) | groups {','.join(groups)}"
           f"{' (raw)' if a.raw else ''}{f' + {a.emb} embedding PCs' if a.emb else ''}"
-          f"{f' | band {a.band} s' if a.band else ''}{' | + clock' if a.clock else ''}")
+          f"{f' | band {a.band} s' if a.band else ''}{' | + clock' if a.clock else ''}"
+          f"{f' | target {a.target}' if a.target != 'boredom' else ''}{f' | labels {a.shift:+d} s' if a.shift else ''}"
+          f"{f' | margin {a.margin} s' if a.margin else ''}")
     for t in TARGETS:
         y = d.loc[used, t].dropna()
         print(f"  {t:10s} {len(y):6d} samples, {y.mean():5.1%} positive")
 
-    folds = list(GroupKFold(n_splits=a.folds).split(d, groups=student))
+    if test_e and a.folds == 1:                  # transfer, same people: all training-experiment rows -> all test rows
+        folds = [(np.flatnonzero(exp_of != test_e), np.flatnonzero(exp_of == test_e))]
+    else:
+        folds = list(GroupKFold(n_splits=a.folds).split(d, groups=student))
+        if test_e:                               # transfer, new people too: test students' training rows are unused
+            folds = [(tr[exp_of[tr] != test_e], te[exp_of[te] == test_e]) for tr, te in folds]
     pred = {m: pd.DataFrame(np.nan, index=d.index, columns=TARGETS) for m in models}
     idx = seq_index(d.rec, a.seq)
     t0 = time.time()
@@ -411,8 +465,8 @@ def main():
     fold_of = np.zeros(len(d), int)
     for f, (_, te_all) in enumerate(folds):
         fold_of[te_all] = f
-    subsets = [("all", np.ones(len(d), bool))]
-    if len(exps) > 1:
+    subsets = [("all", np.ones(len(d), bool))] if not test_e else [(str(test_e), exp_of == test_e)]
+    if len(exps) > 1 and not test_e:
         subsets += [(str(e), exp_of == e) for e in exps]
     rows = []
     for name, sub in subsets:
@@ -424,8 +478,9 @@ def main():
                                  **scores(y, p, student[ok], fold_of[ok], a.boot),
                                  **within_student(y, p, recs[ok], a.boot)))
     S = pd.DataFrame(rows)
-    tag = a.tag or (f"e{a.experiment.replace(',', '+')}_{'+'.join(groups) if a.groups != DEFAULT_GROUPS else 'default'}"
+    tag = a.tag or (f"e{a.experiment.replace(',', '+')}{f'_to{test_e}' if test_e else ''}{'_samepeople' if test_e and a.folds == 1 else ''}_{'+'.join(groups) if a.groups != DEFAULT_GROUPS else 'default'}"
                     f"{'_raw' if a.raw else ''}{f'_emb{a.emb}' if a.emb else ''}{f'_band{a.band}' if a.band else ''}{'_clock' if a.clock else ''}"
+                    f"{f'_shift{a.shift}' if a.shift else ''}{f'_margin{a.margin}' if a.margin else ''}"
                     f"{f'_{a.target}' if a.target != 'boredom' else ''}")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

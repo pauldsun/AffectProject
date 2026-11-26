@@ -15,7 +15,7 @@ dipser_align.py then joins pose.csv on frame_idx and compares our landmarks with
 
   python src/extract_pose.py --videos data/dipser/videos --features data/dipser/features --include experiment_03
 """
-import argparse, sys, time, urllib.request
+import argparse, os, sys, time, urllib.request
 from pathlib import Path
 import cv2, numpy as np, pandas as pd
 import mediapipe as mp
@@ -104,8 +104,11 @@ def main():
         except Exception as ex:
             print(f"[{k}/{len(recs)}] {rec}: FAILED {type(ex).__name__}: {ex}")
             continue
-        df.to_csv(dst / "pose.csv", index=False, float_format="%.6g")
-        np.savez_compressed(dst / "pose.npz", frame_idx=df.frame_idx.to_numpy(), keypoints=kp)
+        # temp names then rename, .npz first: pose.csv (what marks a recording done) only exists once both are whole
+        np.savez_compressed(dst / "pose.tmp.npz", frame_idx=df.frame_idx.to_numpy(), keypoints=kp)
+        os.replace(dst / "pose.tmp.npz", dst / "pose.npz")
+        df.to_csv(dst / "pose.tmp.csv", index=False, float_format="%.6g")
+        os.replace(dst / "pose.tmp.csv", dst / "pose.csv")
         dt = time.time() - t0
         print(f"[{k}/{len(recs)}] {rec}: {len(df)} frames, {dt:.0f} s ({len(df) / dt:.0f} fps) | body on our "
               f"student {df.body_detected.mean():.0%}, hand within 1 shoulder width of the nose "

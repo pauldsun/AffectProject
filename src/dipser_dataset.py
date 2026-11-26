@@ -28,6 +28,7 @@ Features per second (from our extractor only, unless the name starts with data_)
 Targets (from the self-report label change points, at the decision time t = k+1):
   emo_self, att_self raw self-report codes in force at the decision time (emotion 1-9, attention 1-5), so
                      dipser_train.py --target can build the same targets for other states
+  emo_e<i>, att_e<i> the same for expert annotator i (1-5; 4 rate each recording, so some are empty)
   bored_now          1 / 0                       label in force at the decision time
   time_to_bored      s until the next switch to boredom (empty if none before the recording ends); only
                      defined while not bored
@@ -53,13 +54,18 @@ BODY_MOVING = ["shoulder_x", "shoulder_y", "shoulder_tilt", "neck", "head_lean",
 MOVING = ["head_pitch", "head_yaw", "head_roll", "gaze_yaw", "gaze_pitch", "eye_open", "mouth_open", "brow_raise"]
 
 
-def self_events(tar_path):
-    """Self-report label entries only (skips the per-frame metadata, which is most of the archive)."""
+def label_events(tar_path):
+    """Every rater's label entries, self and experts (stops at the per-frame metadata, most of the archive)."""
+    rows, n = [], 0
     with tarfile.open(tar_path, "r:gz") as tf:
         for m in tf:
-            if m.isfile() and "labels" in Path(m.name).parts and Path(m.name).stem.startswith("self"):
-                return pd.DataFrame(dipser.label_rows(json.load(tf.extractfile(m)), "self"))
-    return pd.DataFrame()
+            p = Path(m.name)
+            if m.isfile() and "labels" in p.parts:
+                rows += dipser.label_rows(json.load(tf.extractfile(m)), dipser.rater_name(p.stem))
+                n += 1
+            elif n and m.isfile():
+                break
+    return pd.DataFrame(rows)
 
 
 def per_second(fr):
@@ -110,10 +116,16 @@ def targets(ev, clock0, n_sec):
     out = pd.DataFrame(index=pd.RangeIndex(n_sec, name="sec"))
     if ev.empty:
         return out
+    lab = dipser.values_at(ev, t_dec)                     # every rater
+    ev = ev[ev.rater == "self"]                           # the targets below are the student's own reports
+    if ev.empty:
+        return out
     emo = ev.dropna(subset=["emotion"]).sort_values(["t", "order"], kind="stable")
-    lab = dipser.values_at(ev, t_dec)
     now = lab["emo_self"]
     out["emo_self"], out["att_self"] = now, lab["att_self"]   # raw self-report codes, for other targets
+    for k in sorted(lab):                                 # the experts' codes too (emo_e1 .. att_e5, where rated)
+        if not k.endswith("_self"):
+            out[k] = lab[k]
     out["bored_now"] =np.where(np.isnan(now), np.nan, (now == dipser.BOREDOM).astype(float))
     # switches into / out of boredom, as times
     b = (emo.emotion.values == dipser.BOREDOM)
@@ -146,7 +158,7 @@ def build(rec, root, warmup):
     sec = per_second(fr)
     zcols = [c for c in sec if c not in ("n_frames", "face_frac", "body_frac")]   # face_frac is ~always 1: no spread
     sec = sec.join(causal_z(sec, zcols, warmup))
-    ev = self_events(root / "videos" / rec / "extras.tar.gz")
+    ev = label_events(root / "videos" / rec / "extras.tar.gz")
     sec = sec.join(targets(ev, fr.clock.iloc[0], len(sec)))
     sec.insert(0, "group", g), sec.insert(1, "experiment", e), sec.insert(2, "subject", s)
     sec.insert(3, "student", f"g{g}s{s}")                 # the unit for student-disjoint splits
@@ -179,6 +191,9 @@ def main():
             print(f"[{i}/{len(recs)}] {rec}: FAILED {type(ex).__name__}: {ex}")
             continue
         rows.append(df), embs.append(E)
+        if "bored_now" not in df:                          # e.g. g1 e8 s12: expert ratings only, no self-report
+            print(f"[{i}/{len(recs)}] {rec}: {len(df)} s, NO self-report (kept for expert targets)")
+            continue
         print(f"[{i}/{len(recs)}] {rec}: {len(df)} s, bored {df.bored_now.mean():.0%}, "
               f"onsets within 10 s: {int(df.onset_10s.sum())} s")
     if not rows:
