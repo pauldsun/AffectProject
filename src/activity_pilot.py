@@ -385,7 +385,7 @@ def cmd_compare(a):
     rel = lambda X: (X - X.groupby(stud).transform("median")).add_suffix("_rel")   # removes each camera's angle
     rh = [c for c in h if c.startswith("rh_") and c != "rh_found"]
     H = pd.concat([h, rel(h[rh])], axis=1)
-    for c in ("rh_head_yaw", "rh_gaze_yaw"):                                # turned toward the nearest neighbour
+    for c in ("rh_head_yaw", "rh_gaze_pitch"):     # turned toward the nearest neighbour (gaze_pitch = the HORIZONTAL gaze, see features.py)
         H[c + "_to_nb"] = H[c + "_rel"] * H.nb_side
         H[c + "_abs"] = H[c + "_rel"].abs()
     DK = pd.concat([dk, rel(dk.drop(columns="dk_found"))], axis=1)

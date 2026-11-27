@@ -23,6 +23,14 @@ primitive counts as evidence in which setting, with the DIPSER result behind it.
   python src/perceive.py train --experiments 2,3,8                 # -> data/models/perceive.joblib
   python src/perceive.py run --rec DIPSEER/group_01/experiment_03/subject_04 --setting lecture
   python src/perceive.py evaluate --include experiment_04          # a new activity: scores + hand-cue tests
+  python src/perceive.py video me.mov --setting lecture             # any video -> reports + annotated.mp4
+  python src/perceive.py live --setting lecture [--device cuda]     # webcam, report on screen every second
+
+video / live run our own extractors frame by frame (FrameProcessor: OpenFace 3.0 face + MediaPipe pose, frames
+shrunk to 640 wide like the DIPSER desk cameras). The face landmark model is CPU-only on a Mac, so live runs at
+~4.4 fps there (DIPSER desk cameras: ~5-9 fps); --device cuda puts all face models on the GPU. Affect needs
+WARMUP s of the person's own baseline before it means anything, and its level is calibrated to DIPSER's
+classrooms: read the change against your own baseline (vs_own), not the raw probability.
 
 Inputs per recording (the usual pipeline): extract_features.py, extract_pose.py, dipser_align.py ->
 data/dipser/aligned/<rec>/frames.csv.gz and data/dipser/features/<rec>/pose.npz. Self-reports (extras.tar.gz)
@@ -94,8 +102,20 @@ def face_seconds(fr):
     return sec, X
 
 
-def hand_seconds(fr, rec, root):
-    """Per-second hand primitives from our desk pose. Empty (NaN) where there is no pose."""
+def dipser_keypoints(fr, rec, root):
+    """features/<rec>/pose.npz (extract_pose.py) -> (len(fr), 33, 4) keypoints in fr's row order, or None."""
+    pz = root / "features" / rec / "pose.npz"
+    if not pz.exists():
+        return None
+    z = np.load(pz)
+    kp = pd.DataFrame({"frame_idx": z["frame_idx"]}).join(
+        pd.DataFrame(z["keypoints"].astype(np.float32).reshape(len(z["frame_idx"]), -1)))
+    m = fr[["frame_idx"]].merge(kp, on="frame_idx", how="left")
+    return m.drop(columns=["frame_idx"]).to_numpy(np.float32).reshape(len(m), 33, 4)
+
+
+def hand_seconds(fr, P):
+    """Per-second hand primitives from our desk pose (P: keypoints per frame row, or None). NaN without pose."""
     n_sec = int(fr.t.iloc[-1]) + 1
     out = pd.DataFrame(index=pd.RangeIndex(n_sec, name="sec"))
     cols = ["in_view", "at_face", "still_at_face", "hands_still", "speed"]
@@ -112,17 +132,11 @@ def hand_seconds(fr, rec, root):
     out["still_at_face"] = ((m < AT_FACE) & (sd < STILL_SD)).astype(float).where(m.notna())
     out["hands_still"] = (sd < 0.05).astype(float).where(m.notna())
     # wrist speed (shoulder widths / s) between consecutive frames, from the keypoints
-    pz = root / "features" / rec / "pose.npz"
     out["speed"] = np.nan
-    if pz.exists():
-        z = np.load(pz)
-        kp = pd.DataFrame({"frame_idx": z["frame_idx"]}).join(
-            pd.DataFrame(z["keypoints"].astype(np.float32).reshape(len(z["frame_idx"]), -1)))
-        m = fr[["frame_idx", "t"]].merge(kp, on="frame_idx", how="left")
-        P = m.drop(columns=["frame_idx", "t"]).to_numpy().reshape(len(m), 33, 4)
+    if P is not None and len(P) > 1:
         sw = np.linalg.norm(P[:, SH_L, :2] - P[:, SH_R, :2], axis=1)
         mid = (P[:, SH_L, :2] + P[:, SH_R, :2]) / 2
-        dt = np.diff(m.t.to_numpy())
+        dt = np.diff(fr.t.to_numpy())
         sp = []
         for w in (WR_L, WR_R):
             pos = (P[:, w, :2] - mid) / sw[:, None]
@@ -130,7 +144,7 @@ def hand_seconds(fr, rec, root):
             ok = (P[1:, w, 3] > VISIBLE) & (P[:-1, w, 3] > VISIBLE) & (dt > 0) & (dt <= 0.6)
             sp.append(np.where(ok, v, np.nan))
         s = np.fmax(sp[0], sp[1])                            # the more active hand
-        out["speed"] = pd.Series(s, index=m.index[1:]).groupby(k.iloc[1:].to_numpy()).median()
+        out["speed"] = pd.Series(s).groupby(k.iloc[1:].to_numpy()).median()
     return out
 
 
@@ -182,8 +196,20 @@ def cmd_train(a):
 
 
 def perceive(rec, root, M):
-    """One recording -> per-second table: affect probabilities + hand primitives (+ self-report if present)."""
+    """One DIPSER recording -> per-second table: affect + hand primitives (+ self-report if present)."""
     fr = load_rec(rec, root)
+    out = score(fr, dipser_keypoints(fr, rec, root), M)
+    extras = root / "videos" / rec / "extras.tar.gz"
+    if extras.exists():                                    # self-report, for evaluate only
+        tg = targets(label_events(extras), fr.clock.iloc[0], len(out))
+        if "emo_self" in tg:
+            for name, code in AFFECTS.items():
+                out[f"self_{name}"] = np.where(tg.emo_self.isna(), np.nan, (tg.emo_self == code).astype(float))
+    return out
+
+
+def score(fr, P, M):
+    """Frame rows (face + body columns, t in s from the start) + keypoints -> per-second affect and hands."""
     sec, X = face_seconds(fr)
     Xs = scale(X[M["cols"]], M["mu"], M["sd"])
     out = pd.DataFrame(index=sec.index)
@@ -191,14 +217,8 @@ def perceive(rec, root, M):
     out["warming_up"] = sec[f"z_{FACE_COLS[0]}"].isna()
     for name, lr in M["models"].items():
         out[f"p_{name}"] = lr.predict_proba(Xs)[:, 1]
-    out = out.join(hand_seconds(fr, rec, root))
+    out = out.join(hand_seconds(fr, P))
     out["active"] = (out.speed > M["hand_thr"]).astype(float).where(out.speed.notna())
-    extras = root / "videos" / rec / "extras.tar.gz"
-    if extras.exists():                                    # self-report, for evaluate only
-        tg = targets(label_events(extras), fr.clock.iloc[0], len(out))
-        if "emo_self" in tg:
-            for name, code in AFFECTS.items():
-                out[f"self_{name}"] = np.where(tg.emo_self.isna(), np.nan, (tg.emo_self == code).astype(float))
     return out
 
 
@@ -340,6 +360,280 @@ def cmd_evaluate(a):
     print("\n(Add a hand cue to CUES for this activity only if it holds here; ~1 in 20 tests is p < .05 by chance.)")
 
 
+# ------------------------------------------------------------------------------------- any video / webcam
+class FrameProcessor:
+    """Our two extractors on one BGR frame: OpenFace 3.0 face features (features.py) + MediaPipe pose of the
+    same person (extract_pose.py / body.py). The same code paths as the DIPSER pipeline, one frame at a time."""
+
+    def __init__(self, device, pose_model="data/models/pose_landmarker_full.task", max_poses=2, max_width=640):
+        import urllib.request
+        from features import FeatureExtractor
+        from extract_pose import landmarker, MODEL_URL
+        if not Path(pose_model).exists():                     # same model file extract_pose.py uses
+            Path(pose_model).parent.mkdir(parents=True, exist_ok=True)
+            print(f"downloading {MODEL_URL}")
+            urllib.request.urlretrieve(MODEL_URL, pose_model)
+        self.face = FeatureExtractor(device)
+        self.pose = landmarker(Path(pose_model), max_poses)
+        self.n, self.last_ms, self.max_width = 0, -1, max_width
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(1)                     # pose runs while the face models run
+
+    def step(self, frame, t):
+        """-> (row dict for the frame table, keypoints (33, 4) or NaN, face box or None)."""
+        import cv2, mediapipe as mp
+        from body import body_features, empty_body, pick_person
+        scale = 1.0
+        if self.max_width and frame.shape[1] > self.max_width:  # DIPSER desk cameras are 640 wide; features
+            scale = self.max_width / frame.shape[1]           # are relative to the image, so this only saves time
+            frame = cv2.resize(frame, (self.max_width, int(round(frame.shape[0] * scale))))
+        h, w = frame.shape[:2]
+        ms = max(int(t * 1000), self.last_ms + 1)             # MediaPipe VIDEO mode needs rising timestamps
+        self.last_ms = ms
+        job = self.pool.submit(self.pose.detect_for_video,
+                               mp.Image(image_format=mp.ImageFormat.SRGB,
+                                        data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), ms)
+        r = self.face.process(frame)
+        res = job.result()
+        poses = [np.array([[p.x, p.y, p.z, p.visibility] for p in pl], np.float32) for pl in res.pose_landmarks]
+        f = r.features
+        face = ((f["face_x"] * w, f["face_y"] * h, f["face_size"] * w) if f["face_detected"] == 1 else None)
+        j = pick_person(poses, w, h, face)
+        body = body_features(poses[j], w, h, len(poses)) if j is not None else empty_body(len(poses))
+        kp = poses[j] if j is not None else np.full((33, 4), np.nan, np.float32)
+        row = {"frame_idx": self.n, "t": t, "clock": t, **f, **body}
+        self.n += 1
+        self.last_face = dict(lm=None if r.landmarks is None else r.landmarks / scale, f=f)
+        return row, kp, (None if r.box is None else r.box / scale)   # box in the caller's frame pixels
+
+
+class Session:
+    """The growing frame table of one person + the latest report, recomputed once per second."""
+
+    def __init__(self, M, setting, window):
+        self.M, self.setting, self.window = M, setting, window
+        self.rows, self.kps, self.S, self.report = [], [], None, None
+
+    def add(self, row, kp):
+        self.rows.append(row)
+        self.kps.append(kp)
+
+    def update(self, t_end):
+        fr = pd.DataFrame(self.rows)
+        if len(fr) < 2 or t_end < 1:
+            return None
+        self.S = score(fr, np.stack(self.kps), self.M)
+        self.report = window_report(self.S, min(t_end, len(self.S)), self.window, self.setting, "you")
+        return self.report
+
+    def save(self, out):
+        out.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(self.rows).to_csv(out / "frames.csv", index=False, float_format="%.5g")
+        if self.S is not None:
+            self.S.to_csv(out / "seconds.csv", float_format="%.4g")
+            n = len(self.S)
+            reps = [window_report(self.S, t, self.window, self.setting, "you") for t in range(1, n + 1)]
+            (out / "reports.jsonl").write_text("\n".join(json.dumps(r) for r in reps) + "\n")
+        print(f"-> {out}/frames.csv, seconds.csv, reports.jsonl")
+
+
+def draw_gaze(frame, face, s):
+    """Eye gaze (magenta, from each pupil) and head direction (cyan, from the nose tip), plus the angles.
+    The model's two gaze outputs are stored as gaze_yaw, gaze_pitch (features.py), but a live test (head still,
+    eyes left / right / up / down) showed the SECOND one is the horizontal angle and the first the vertical one,
+    so they are swapped here: horizontal h = gaze_pitch column, vertical v = gaze_yaw column. Arrow: OpenFace's
+    gazeto3d convention (demo2.py), x = -cos(v) sin(h), y = -sin(v). Signs still to be checked live.
+    Head: +yaw = face turned toward image left, +pitch = face tilted down (features.head_pose)."""
+    import cv2
+    lm, f = face["lm"], face["f"]
+    if lm is None or f.get("face_detected") != 1:
+        return ["gaze: no face"]
+    iod = np.linalg.norm(lm[96] - lm[97])                    # WFLW 98-point: 96 / 97 = pupils, 54 = nose tip
+    L = 2.0 * iod
+    gh, gv = f["gaze_pitch"], f["gaze_yaw"]                   # radians; swapped, see above
+    d = np.array([-np.cos(gv) * np.sin(gh), -np.sin(gv)]) * L
+    for i in (96, 97):
+        a = tuple(lm[i].astype(int))
+        cv2.arrowedLine(frame, a, tuple((lm[i] + d).astype(int)), (255, 0, 255), int(2 * s), tipLength=0.25)
+    hy, hp = np.radians(f["head_yaw"]), np.radians(f["head_pitch"])
+    hd = np.array([-np.sin(hy) * np.cos(hp), np.sin(hp)]) * L
+    cv2.arrowedLine(frame, tuple(lm[54].astype(int)), tuple((lm[54] + hd).astype(int)), (255, 255, 0),
+                    int(2 * s), tipLength=0.25)
+    for i in (96, 97):
+        cv2.circle(frame, tuple(lm[i].astype(int)), int(3 * s), (255, 0, 255), -1)
+    return [f"eye gaze  horiz {np.degrees(gh):+5.1f}  vert {np.degrees(gv):+5.1f} deg (magenta)",
+            f"head      yaw {f['head_yaw']:+5.1f}  pitch {f['head_pitch']:+5.1f} deg (cyan)",
+            f"eyes open {f['eye_open']:.2f} | face score {f['det_score']:.2f}"]
+
+
+def draw(frame, kp, box, rep, t, fps=None, face=None):
+    """Overlay: face box, shoulders / wrists / nose, the wrist-to-nose line, and the latest report
+    (+ gaze and head arrows when `face` is given)."""
+    import cv2
+    h, w = frame.shape[:2]
+    s = max(1.0, w / 960)
+    gaze_lines = draw_gaze(frame, face, s) if face is not None else []
+    if box is not None:
+        cv2.rectangle(frame, tuple(map(int, box[:2])), tuple(map(int, box[2:])), (255, 200, 0), int(2 * s))
+    if np.isfinite(kp[NOSE, 0]):
+        P = lambda i: (int(kp[i, 0] * w), int(kp[i, 1] * h))
+        sw = np.hypot((kp[SH_L, 0] - kp[SH_R, 0]) * w, (kp[SH_L, 1] - kp[SH_R, 1]) * h)
+        cv2.line(frame, P(SH_L), P(SH_R), (200, 200, 200), int(2 * s))
+        for i in (WR_L, WR_R):
+            if kp[i, 3] < VISIBLE:
+                continue
+            d = np.hypot((kp[i, 0] - kp[NOSE, 0]) * w, (kp[i, 1] - kp[NOSE, 1]) * h) / max(sw, 1)
+            col = (0, 0, 255) if d < AT_FACE else (0, 255, 0)
+            cv2.circle(frame, P(i), int(9 * s), col, -1)
+            if d < AT_FACE:
+                cv2.line(frame, P(i), P(NOSE), col, int(2 * s))
+        cv2.circle(frame, P(NOSE), int(5 * s), (255, 255, 255), -1)
+    lines = [f"t {t:5.1f} s" + (f"   {fps:4.1f} fps" if fps else "")]
+    if rep is None or rep["warming_up"]:
+        lines.append(f"warming up: affect needs {WARMUP} s of your own baseline")
+    if rep is not None:
+        a, hd = rep["affect"], rep["hands"]
+        lines += [f"boredom   {a['boredom']:.2f}  ({a['boredom_vs_own']:+.1f} sd vs your own)",
+                  f"enjoyment {a['enjoyment']:.2f}  ({a['enjoyment_vs_own']:+.1f} sd vs your own)"]
+        fmt = lambda v, pct=True: "n/a" if v is None else (f"{v:.0%}" if pct else f"{v:.1f}")
+        lines += [f"hands in view {fmt(hd['in_view'])} | at face {fmt(hd['at_face'])} "
+                  f"(still {hd['at_face_still_s']:.0f} s)",
+                  f"hands active {fmt(hd['active'])} | speed {fmt(hd['speed'], False)} | "
+                  f"face seen {fmt(rep['quality']['face_seen'])}"]
+        ev = [e["cue"] for e in rep["evidence"] if e["cue"] not in AFFECTS]
+        lines.append(f"setting {rep['setting']}: hand evidence {', '.join(ev) if ev else 'none'}"
+                     f"  (last {rep['window_s']} s)")
+    lines += ([""] + gaze_lines) if gaze_lines else []
+    fs, lh = 0.55 * s, int(26 * s)                        # text in a side bar, so the image stays uncovered
+    panel = np.zeros((max(h, lh * (len(lines) + 1)), int(520 * s), 3), np.uint8)
+    for i, txt in enumerate(lines):
+        cv2.putText(panel, txt, (int(10 * s), lh * (i + 1)), cv2.FONT_HERSHEY_SIMPLEX, fs, (255, 255, 255),
+                    max(1, int(s)), cv2.LINE_AA)
+    img = np.zeros((panel.shape[0], w + panel.shape[1], 3), np.uint8)
+    img[:h, :w], img[:, w:] = frame, panel
+    return img
+
+
+def cmd_video(a):
+    """Any video file -> per-second table, reports and an annotated copy (two passes: measure, then draw)."""
+    import cv2, joblib, subprocess
+    from extract_features import sampled_frames
+    M = joblib.load(a.model)
+    video = Path(a.video)
+    out = Path(a.out or f"results/perceive/{video.stem}")
+    proc, sess = FrameProcessor(a.device), Session(M, a.setting, a.window)
+    cap = cv2.VideoCapture(str(video))
+    if not cap.isOpened():
+        sys.exit(f"cannot open {video}")
+    boxes, faces, orig_w = [], [], cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+    for i, (_, t, frame) in enumerate(sampled_frames(cap, a.fps)):
+        row, kp, box = proc.step(frame, t)
+        sess.add(row, kp)
+        boxes.append(box)
+        faces.append(proc.last_face)
+        if i % 50 == 0:
+            print(f"\r  measured {t:6.1f} s", end="", flush=True)
+    cap.release()
+    print()
+    sess.update(int(sess.rows[-1]["t"]) + 1)
+    sess.save(out)
+    n_sec = len(sess.S)
+    reps = {t: window_report(sess.S, t, a.window, a.setting, "you") for t in range(1, n_sec + 1)}
+    # pass 2: draw the report in force at each frame (the one from the last full second: causal)
+    cap = cv2.VideoCapture(str(video))
+    ff, writer = None, None
+    for i, (_, t, frame) in enumerate(sampled_frames(cap, a.fps)):
+        if i >= len(sess.kps):
+            break
+        if a.width and frame.shape[1] > a.width:
+            frame = cv2.resize(frame, (a.width, int(frame.shape[0] * a.width / frame.shape[1])))
+            k = a.width / orig_w
+            box = None if boxes[i] is None else boxes[i] * k
+            face = dict(faces[i], lm=None if faces[i]["lm"] is None else faces[i]["lm"] * k)
+        else:
+            box, face = boxes[i], faces[i]
+        img = draw(frame, sess.kps[i], box, reps.get(int(t)), t, face=face if a.gaze else None)
+        if writer is None:
+            hh, ww = img.shape[:2]
+            ff = out / "annotated.mp4"
+            writer = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                                       "-s", f"{ww}x{hh}", "-r", str(a.fps), "-i", "-", "-c:v", "libx264",
+                                       "-pix_fmt", "yuv420p", "-crf", "23", str(ff)], stdin=subprocess.PIPE)
+        writer.stdin.write(np.ascontiguousarray(img).tobytes())
+    cap.release()
+    if writer:
+        writer.stdin.close()
+        writer.wait()
+        print(f"-> {ff}")
+    S = sess.S[~sess.S.warming_up]
+    if len(S):
+        print(f"\nafter warm-up ({len(S)} s): boredom {S.p_boredom.mean():.2f} (range {S.p_boredom.min():.2f}-"
+              f"{S.p_boredom.max():.2f}), enjoyment {S.p_enjoyment.mean():.2f} ({S.p_enjoyment.min():.2f}-"
+              f"{S.p_enjoyment.max():.2f}) | hand at face {S.at_face.mean():.0%} of s, hands in view "
+              f"{S.in_view.mean():.0%}, active {S.active.mean():.0%} of the s with wrists")
+
+
+def cmd_live(a):
+    """Webcam (or a video file played in real time): the report updates every second on screen."""
+    import cv2, joblib, time
+    M = joblib.load(a.model)
+    src = int(a.camera) if str(a.camera).isdigit() else a.camera
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        sys.exit(f"cannot open camera {a.camera} (macOS: allow camera access for your terminal / VS Code)")
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    is_file = not isinstance(src, int)
+    native = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    print("loading models...")
+    proc, sess = FrameProcessor(a.device), Session(M, a.setting, a.window)
+    t0, last_sec, k, times = time.time(), 0, 0, []
+    print(f"running: {'q / Esc in the window to stop' if not a.no_window else 'Ctrl-C to stop'}")
+    try:
+        while True:
+            now = time.time() - t0
+            if a.seconds and now > a.seconds:
+                break
+            if is_file:                                       # play the file at its own speed: skip what we missed
+                while k / native < now:
+                    if not cap.grab():
+                        raise StopIteration
+                    k += 1
+                ok, frame = cap.retrieve()
+            else:
+                ok, frame = cap.read()
+            if not ok:
+                break
+            t = time.time() - t0
+            row, kp, box = proc.step(frame, t)
+            sess.add(row, kp)
+            times.append(time.time())
+            if int(t) > last_sec:                             # once a second: new per-second scores + report
+                last_sec = int(t)
+                rep = sess.update(last_sec)
+                if a.no_window and rep is not None and last_sec % 5 == 0:
+                    af, hd = rep["affect"], rep["hands"]
+                    print(f"  {last_sec:4d} s  boredom {af['boredom']:.2f}  enjoyment {af['enjoyment']:.2f}  "
+                          f"at face {hd['at_face']}  active {hd['active']}  "
+                          f"{'(warming up)' if rep['warming_up'] else ''}", flush=True)
+            fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 10 else None
+            times = times[-30:]
+            if not a.no_window:
+                cv2.imshow("perceive", draw(frame, kp, box, sess.report, t, fps,
+                                            proc.last_face if a.gaze else None))
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+    except (KeyboardInterrupt, StopIteration):
+        pass
+    cap.release()
+    cv2.destroyAllWindows()
+    n = len(sess.rows)
+    el = sess.rows[-1]["t"] if n else 0
+    print(f"{n} frames in {el:.0f} s = {n / max(el, 1e-9):.1f} fps processed (DIPSER desk cameras: ~5-9 fps)")
+    if n > 1:
+        sess.update(int(el) + 1)
+        sess.save(Path(a.out or time.strftime("results/perceive/live_%Y%m%d_%H%M%S")))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -360,9 +654,26 @@ def main():
     e.add_argument("--save", default="", help="also write the per-second table (csv)")
     for p in (r, e):
         p.add_argument("--data", default="data/dipser", help="folder with aligned/, features/, videos/")
+    v = sub.add_parser("video", help="any video file (e.g. of yourself) -> reports + annotated video")
+    v.add_argument("video")
+    v.add_argument("--fps", type=float, default=8, help="frames analysed per second (DIPSER desk: ~5-9)")
+    v.add_argument("--width", type=int, default=960, help="width of the annotated video")
+    v.add_argument("--out", default="", help="folder (default results/perceive/<video name>)")
+    l = sub.add_parser("live", help="webcam in real time")
+    l.add_argument("--camera", default="0", help="camera index, or a video file to play in real time")
+    l.add_argument("--seconds", type=float, default=0, help="stop after this long (0 = until q / Esc)")
+    l.add_argument("--no-window", action="store_true", help="print every 5 s instead of showing video")
+    l.add_argument("--out", default="", help="folder (default results/perceive/live_<date>_<time>, never overwritten)")
+    for p in (v, l):
+        p.add_argument("--setting", default="unknown", choices=sorted(CUES) + ["unknown"])
+        p.add_argument("--window", type=int, default=20)
+        p.add_argument("--device", default="mps", choices=["cpu", "cuda", "mps"])
+        p.add_argument("--gaze", action="store_true", help="draw eye-gaze and head-direction arrows + angles")
+    for p in (r, e, v, l):
         p.add_argument("--model", default="data/models/perceive.joblib")
     a = ap.parse_args()
-    {"train": cmd_train, "run": cmd_run, "evaluate": cmd_evaluate}[a.command](a)
+    {"train": cmd_train, "run": cmd_run, "evaluate": cmd_evaluate, "video": cmd_video,
+     "live": cmd_live}[a.command](a)
 
 
 if __name__ == "__main__":

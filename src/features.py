@@ -42,6 +42,9 @@ FEATURE_COLUMNS = (
     + [f"emo_{e}" for e in EMOTIONS]                                   # softmax probabilities
     + [f"au_{i}" for i in range(8)]                                    # AU presence scores
     + ["gaze_yaw", "gaze_pitch"]                                       # radians (MPIIGaze convention)
+    # NB: a live check (head still, eyes moved) showed the model's 2nd output is the HORIZONTAL angle and the
+    # 1st the vertical one, i.e. these two names are swapped. Kept as is so all extracted data and trained
+    # models stay consistent (models use both columns the same way); perceive.draw_gaze swaps them for display.
     + ["head_pitch", "head_yaw", "head_roll", "pnp_err"]               # degrees; pnp_err = fit quality
     + ["eye_open", "mouth_open", "brow_raise", "brow_gap"]             # landmark geometry / IOD
     + ["face_x", "face_y", "face_size"]                                # position in frame, 0-1
