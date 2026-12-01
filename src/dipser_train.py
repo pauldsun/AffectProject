@@ -96,6 +96,9 @@ GROUPS = {                                    # per-second columns of dipser_dat
                                     "head_lean", "hand_face", "hands_visible")]
             + [f"{c}_sd" for c in ("shoulder_x", "shoulder_y", "shoulder_tilt", "neck", "head_lean", "hand_face")],
     "hand": ["data_hand_left", "data_hand_right"],      # the DATASET's hand detector, not ours: off by default
+    # HSEmotion's AffectNet scores on our face crops (extract_pretrained.py dataset --emb hsemotion): off by default
+    "hse": ["hse_valence_mean", "hse_arousal_mean"] + [f"hse_{e}_mean" for e in
+            ("anger", "contempt", "disgust", "fear", "happiness", "neutral", "sadness", "surprise")],
 }
 DEFAULT_GROUPS = "pose,gaze,emotion,au,geometry,position"
 ALL_MODELS = "base,time,lr_now,lr_win,hgb_win,gru,lstm,tcn"
