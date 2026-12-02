@@ -25,6 +25,8 @@ primitive counts as evidence in which setting, with the DIPSER result behind it.
   python src/perceive.py evaluate --include experiment_04          # a new activity: scores + hand-cue tests
   python src/perceive.py video me.mov --setting lecture             # any video -> reports + annotated.mp4
   python src/perceive.py live --setting lecture [--device cuda]     # webcam, report on screen every second
+  python src/perceive.py video s1.mp4 --setting lecture --selfreport s1.selfreport.csv   # vs your own reports
+                                                                    # (record_session.py records both)
 
 video / live run our own extractors frame by frame (FrameProcessor: OpenFace 3.0 face + MediaPipe pose, frames
 shrunk to 640 wide like the DIPSER desk cameras). The face landmark model is CPU-only on a Mac, so live runs at
@@ -265,6 +267,97 @@ def window_report(S, t_end, window, setting, student):
                 affect=affect, hands=hands, evidence=evidence, context=context)
 
 
+# ------------------------------------------------------------------------------- your own self-report
+SELF_WORDS = {"bored": "boredom", "enjoying": "enjoyment"}  # record_session.py state -> the affect it labels
+SELF_KEYS = {ord("b"): "bored", ord("e"): "enjoying", ord("n"): "neutral"}
+
+
+def state_at(log, t, source=("press", "probe", "retro")):
+    """The last reported state at or before t (s), or None."""
+    L = log[log.source.isin(source) & (log.t <= t)]
+    return L.state.iloc[-1] if len(L) else None
+
+
+PROBE_GAP, PROBE_WIN, PROBE_MASK = 4, 10, 10    # probe scoring: the 10 s ending 4 s before the prompt (Bosch &
+                                               # D'Mello 2021); per-second scores drop the 10 s after a prompt
+
+
+def probe_table(log):
+    """Each probe answer (source=probe) with the prompt it answered (source=prompt; older logs: the answer time)."""
+    P = log[log.source == "probe"][["t", "state"]].rename(columns={"t": "t_answer"}).sort_values("t_answer")
+    prompts = np.sort(log.t[log.source == "prompt"].to_numpy())
+    i = np.searchsorted(prompts, P.t_answer.to_numpy(), side="right") - 1
+    P["t_prompt"] = np.where(i >= 0, prompts[np.maximum(i, 0)] if len(prompts) else 0, P.t_answer)
+    return P.reset_index(drop=True)
+
+
+def attach_selfreport(S, log):
+    """Self-report change points (record_session.py: t, state, source) -> per-second columns: the state in force
+    at the END of each second (the decision time, as for DIPSER), self_<affect> 1/0, the phase marker in force,
+    self_press (a key was pressed in that second: the hand went to the keyboard, so hand cues there are not
+    behaviour) and after_probe (within PROBE_MASK s after a probe prompt: the beep itself may re-engage you)."""
+    S = S.copy()
+    t_dec = S.index.to_numpy() + 1.0
+    for col, src in (("self_state", ("press", "probe", "retro")), ("phase", ("phase",))):
+        L = log[log.source.isin(src)].sort_values("t", kind="stable")
+        i = np.searchsorted(L.t.to_numpy(), t_dec, side="right") - 1
+        S[col] = pd.Series(L.state.to_numpy()[np.maximum(i, 0)] if len(L) else None, index=S.index).where(i >= 0)
+    for word, name in SELF_WORDS.items():
+        S[f"self_{name}"] = (S.self_state == word).astype(float).where(S.self_state.notna())
+    keys = log.t[log.source.isin(("press", "probe", "phase", "retro"))]
+    S["self_press"] = S.index.isin(np.floor(keys).astype(int)).astype(float)
+    after = np.zeros(len(S), bool)
+    for tp in log.t[log.source == "prompt"]:           # seconds k whose decision time k+1 is in (tp, tp + MASK]
+        after |= (t_dec > tp) & (t_dec <= tp + PROBE_MASK)
+    S["after_probe"] = after.astype(float)
+    return S
+
+
+def selfreport_summary(S, window, log=None):
+    """How the model's per-second and window-averaged estimates line up with your own reports."""
+    from sklearn.metrics import roc_auc_score
+    S = S.copy()
+    for n in AFFECTS:                                       # trailing mean, as the report uses
+        S[f"w_{n}"] = S[f"p_{n}"].rolling(window, min_periods=1).mean()
+    keep = ~S.warming_up & S.self_state.notna()
+    masked = int((keep & (S.after_probe > 0)).sum()) if "after_probe" in S else 0
+    X = S[keep & ~(S.after_probe > 0)] if "after_probe" in S else S[keep]
+    print(f"\nyour self-report vs the model, per second ({len(X)} s after warm-up with a report"
+          + (f"; {masked} s just after a probe left out" if masked else "") + "):")
+    for n in AFFECTS:
+        y = X[f"self_{n}"]
+        if min(y.sum(), (1 - y).sum()) >= 30:                # fewer seconds on one side: an AUROC means little
+            print(f"  {n:9s} reported {y.mean():4.0%} of s | AUROC per second {roc_auc_score(y, X[f'p_{n}']):.2f}, "
+                  f"{window} s mean {roc_auc_score(y, X[f'w_{n}']):.2f}   (DIPSER, new activity, within-student: "
+                  f"{'0.61' if n == 'boredom' else '0.71'})")
+        else:
+            print(f"  {n:9s} reported {y.mean():4.0%} of s: needs >= 30 s both reported and not reported to score")
+    cols = [f"w_{n}" for n in AFFECTS] + ["at_face", "in_view"]
+    for by in ("self_state", "phase"):
+        if X[by].notna().any():
+            print(f"\nmean by {by} ({window} s averages; hands = share of seconds):")
+            print(X.groupby(by, sort=False)[cols].mean().assign(seconds=X.groupby(by, sort=False).size())
+                  .round(2).to_string())
+    P = probe_table(log) if log is not None else []
+    if len(P):
+        t_dec = S.index.to_numpy() + 1.0
+        rows = []
+        for r in P.itertuples():                         # model output over [prompt - GAP - WIN, prompt - GAP)
+            m = (t_dec > r.t_prompt - PROBE_GAP - PROBE_WIN) & (t_dec <= r.t_prompt - PROBE_GAP) & ~S.warming_up
+            rows.append(dict(t_prompt=r.t_prompt, answered_after=r.t_answer - r.t_prompt, you=r.state,
+                             **{n: S.loc[m, f"p_{n}"].mean() if m.any() else np.nan for n in AFFECTS}))
+        R = pd.DataFrame(rows)
+        print(f"\nprobes: the model's mean over the {PROBE_WIN} s ending {PROBE_GAP} s before each prompt "
+              f"(nan = warm-up):")
+        print(R.round(2).to_string(index=False))
+        for n in AFFECTS:
+            y = (R.you == {v: k for k, v in SELF_WORDS.items()}[n]).astype(int)[R[n].notna()]
+            if y.nunique() == 2:
+                print(f"  {n:9s} {int(y.sum())}/{len(y)} probes yes | AUROC {roc_auc_score(y, R[n].dropna()):.2f}"
+                      + ("  (few probes: read the table, not this number)" if min(y.sum(), len(y) - y.sum()) < 5
+                         else ""))
+
+
 def cmd_run(a):
     import joblib
     M = joblib.load(a.model)
@@ -466,9 +559,9 @@ def draw_gaze(frame, face, s):
             f"eyes open {f['eye_open']:.2f} | face score {f['det_score']:.2f}"]
 
 
-def draw(frame, kp, box, rep, t, fps=None, face=None):
+def draw(frame, kp, box, rep, t, fps=None, face=None, you=None):
     """Overlay: face box, shoulders / wrists / nose, the wrist-to-nose line, and the latest report
-    (+ gaze and head arrows when `face` is given)."""
+    (+ gaze and head arrows when `face` is given, + your own last self-report when `you` is given)."""
     import cv2
     h, w = frame.shape[:2]
     s = max(1.0, w / 960)
@@ -503,6 +596,8 @@ def draw(frame, kp, box, rep, t, fps=None, face=None):
         ev = [e["cue"] for e in rep["evidence"] if e["cue"] not in AFFECTS]
         lines.append(f"setting {rep['setting']}: hand evidence {', '.join(ev) if ev else 'none'}"
                      f"  (last {rep['window_s']} s)")
+    if you is not None:
+        lines.append(f"you reported: {you or '-'}")
     lines += ([""] + gaze_lines) if gaze_lines else []
     fs, lh = 0.55 * s, int(26 * s)                        # text in a side bar, so the image stays uncovered
     panel = np.zeros((max(h, lh * (len(lines) + 1)), int(520 * s), 3), np.uint8)
@@ -536,6 +631,9 @@ def cmd_video(a):
     cap.release()
     print()
     sess.update(int(sess.rows[-1]["t"]) + 1)
+    log = pd.read_csv(a.selfreport) if a.selfreport else None
+    if log is not None:
+        sess.S = attach_selfreport(sess.S, log)
     sess.save(out)
     n_sec = len(sess.S)
     reps = {t: window_report(sess.S, t, a.window, a.setting, "you") for t in range(1, n_sec + 1)}
@@ -552,7 +650,8 @@ def cmd_video(a):
             face = dict(faces[i], lm=None if faces[i]["lm"] is None else faces[i]["lm"] * k)
         else:
             box, face = boxes[i], faces[i]
-        img = draw(frame, sess.kps[i], box, reps.get(int(t)), t, face=face if a.gaze else None)
+        img = draw(frame, sess.kps[i], box, reps.get(int(t)), t, face=face if a.gaze else None,
+                   you=None if log is None else (state_at(log, t) or ""))
         if writer is None:
             hh, ww = img.shape[:2]
             ff = out / "annotated.mp4"
@@ -571,6 +670,8 @@ def cmd_video(a):
               f"{S.p_boredom.max():.2f}), enjoyment {S.p_enjoyment.mean():.2f} ({S.p_enjoyment.min():.2f}-"
               f"{S.p_enjoyment.max():.2f}) | hand at face {S.at_face.mean():.0%} of s, hands in view "
               f"{S.in_view.mean():.0%}, active {S.active.mean():.0%} of the s with wrists")
+    if log is not None:
+        selfreport_summary(sess.S, a.window, log)
 
 
 def cmd_live(a):
@@ -587,7 +688,10 @@ def cmd_live(a):
     print("loading models...")
     proc, sess = FrameProcessor(a.device), Session(M, a.setting, a.window)
     t0, last_sec, k, times = time.time(), 0, 0, []
-    print(f"running: {'q / Esc in the window to stop' if not a.no_window else 'Ctrl-C to stop'}")
+    log = []                                                  # self-report keys: (t, state, source)
+    print(f"running: {'q / Esc in the window to stop' if not a.no_window else 'Ctrl-C to stop'}"
+          + ("" if a.no_window else " | self-report: b bored, e enjoying, n neither, 1-9 phase "
+                                    "(the model's estimate is on screen, so record_session.py is less biased)"))
     try:
         while True:
             now = time.time() - t0
@@ -618,10 +722,16 @@ def cmd_live(a):
             fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 10 else None
             times = times[-30:]
             if not a.no_window:
+                you = next((s for _, s, src in reversed(log) if src == "press"), "") if log else None
                 cv2.imshow("perceive", draw(frame, kp, box, sess.report, t, fps,
-                                            proc.last_face if a.gaze else None))
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                                            proc.last_face if a.gaze else None, you))
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
                     break
+                if key in SELF_KEYS:
+                    log.append((round(t, 2), SELF_KEYS[key], "press"))
+                elif ord("1") <= key <= ord("9"):
+                    log.append((round(t, 2), f"phase{chr(key)}", "phase"))
     except (KeyboardInterrupt, StopIteration):
         pass
     cap.release()
@@ -631,7 +741,14 @@ def cmd_live(a):
     print(f"{n} frames in {el:.0f} s = {n / max(el, 1e-9):.1f} fps processed (DIPSER desk cameras: ~5-9 fps)")
     if n > 1:
         sess.update(int(el) + 1)
-        sess.save(Path(a.out or time.strftime("results/perceive/live_%Y%m%d_%H%M%S")))
+        out = Path(a.out or time.strftime("results/perceive/live_%Y%m%d_%H%M%S"))
+        L = pd.DataFrame(log, columns=["t", "state", "source"])
+        if len(L):
+            sess.S = attach_selfreport(sess.S, L)
+        sess.save(out)
+        if len(L):
+            L.to_csv(out / "selfreport.csv", index=False)
+            selfreport_summary(sess.S, a.window, L)
 
 
 def main():
@@ -659,6 +776,8 @@ def main():
     v.add_argument("--fps", type=float, default=8, help="frames analysed per second (DIPSER desk: ~5-9)")
     v.add_argument("--width", type=int, default=960, help="width of the annotated video")
     v.add_argument("--out", default="", help="folder (default results/perceive/<video name>)")
+    v.add_argument("--selfreport", default="", help="record_session.py log (.selfreport.csv or .retro.csv): "
+                                                    "adds your reports to seconds.csv / the video and scores the model")
     l = sub.add_parser("live", help="webcam in real time")
     l.add_argument("--camera", default="0", help="camera index, or a video file to play in real time")
     l.add_argument("--seconds", type=float, default=0, help="stop after this long (0 = until q / Esc)")

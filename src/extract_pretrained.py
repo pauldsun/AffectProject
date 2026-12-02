@@ -164,6 +164,9 @@ def run_marlin(a):
     print("MARLIN", a.marlin_model, "on", dev)
     for j, rec in enumerate(recordings(root, a.include, "marlin.npz", a.overwrite), 1):
         t0 = time.perf_counter()
+        if not (root / "aligned" / rec / "frames.csv.gz").exists():   # not aligned to labels -> not in dataset_all
+            print(f"[{j}] {rec}: no aligned/frames.csv.gz, skipped", flush=True)
+            continue
         fr = pd.read_csv(root / "aligned" / rec / "frames.csv.gz", usecols=["frame_idx", "t"])
         tof = dict(zip(fr.frame_idx.astype(int), fr.t))
         n_sec = int(fr.t.iloc[-1]) + 1
